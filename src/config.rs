@@ -5,31 +5,20 @@ use std::path::{Path, PathBuf};
 
 use crate::replace::Rule;
 
-pub const TEMPLATE: &str = r#"# dictate: offline push-to-talk dictation. Restart the app after editing
+macro_rules! template_text {
+    ($whisper:literal) => {
+        concat!(
+            r#"# dictate: offline push-to-talk dictation. Restart the app after editing
 # (the settings window does that for you). Relative paths are relative to this file.
 
-# Whisper model in whisper.cpp GGML format. Its SHA-256 is checked on every start;
-# leave model_sha256 empty to skip the check (e.g. for your own fine-tune).
-# download-models.cmd fetches it from Hugging Face (ggerganov/whisper.cpp).
-model = models\ggml-large-v3-turbo.bin
-model_sha256 = 1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69
-
-# Voice activity detector (Silero, ggml-org/whisper-vad): skips noise-only recordings
-# and trims silence, which stops Whisper from inventing text. Empty = off.
-vad_model = models\ggml-silero-v6.2.0.bin
-vad_model_sha256 = 2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987
-
-# Recognizer: whisper or tinyasr. tinyasr is fast on any CPU, needs a fixed
-# speech language (not auto), and uses the folder below.
-backend = whisper
-
-# Folder with the TinyASR packs (.tzf) and silero_vad.onnx.
-# Download a pack with download-models.cmd or .ps1 -TinyAsr <language>,
-# or download-models.sh --tinyasr <language> on macOS and Linux.
+"#,
+            $whisper,
+            r#"# Folder with the TinyASR packs (.tzf), tinylid.bin and silero_vad.onnx.
+# Missing files are downloaded on the first start.
 tinyasr_dir = models\tinyasr
 
-# Spoken language: a code such as en, ru, de, pl, uk... or auto. Setting it is more
-# reliable than auto, which can misdetect short phrases.
+# Spoken language: auto detects it, or a code such as en, ru, de, pl, uk...
+# Setting it explicitly is more reliable for short phrases.
 language = auto
 
 # Style hint for the model: it copies the punctuation and spelling of this text.
@@ -59,7 +48,6 @@ microphone =
 
 # 1 = greedy (fastest), 5 = beam search (a bit more accurate).
 beam_size = 5
-use_gpu = true
 threads = 4
 
 # Add a space after each inserted phrase.
@@ -73,19 +61,44 @@ history = session
 
 # Animated bubble while dictating, on the monitor with the mouse: bottom | center | off.
 overlay = bottom
-# Show the text being recognized next to the bubble while you speak (uses the GPU while recording).
+# Show the text being recognized next to the bubble while you speak (uses extra CPU while recording).
 live_preview = true
 
 # Once at startup (and once a day), ask GitHub whether a newer version is out, using the
 # system's curl. Only that request goes out, never audio or text. false = never ask.
 check_updates = true
+# Install new versions automatically when idle (needs check_updates); false = ask first.
+auto_update = true
 
 # Interface language: auto (as in Windows) | en | ru | pl | uk.
 ui_language = auto
-"#;
+"#
+        )
+    };
+}
 
-/// Model and threads that suit a CPU-only build: large-v3-turbo takes ~12 s per phrase
-/// on an 8-core CPU, small takes 2-5 s.
+#[cfg(feature = "whisper")]
+pub const TEMPLATE: &str = template_text!(r#"# Recognizer: tinyasr (default) or whisper.
+backend = tinyasr
+
+# Whisper model in whisper.cpp GGML format. Its SHA-256 is checked on every start;
+# leave model_sha256 empty to skip the check (e.g. for your own fine-tune).
+model = models\ggml-large-v3-turbo.bin
+model_sha256 = 1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69
+
+# Voice activity detector (Silero, ggml-org/whisper-vad) for Whisper. Empty = off.
+vad_model = models\ggml-silero-v6.2.0.bin
+vad_model_sha256 = 2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987
+# Whisper on the GPU (when available).
+use_gpu = true
+
+"#);
+#[cfg(not(feature = "whisper"))]
+pub const TEMPLATE: &str = template_text!("");
+
+/// Model and threads that suit a CPU-only Whisper build: large-v3-turbo takes ~12 s per
+/// phrase on an 8-core CPU, small takes 2-5 s.
+#[cfg(all(feature = "whisper", not(feature = "cuda")))]
 const CPU_DEFAULTS: [(&str, &str); 3] = [
     ("model = models\\ggml-large-v3-turbo.bin", "model = models\\ggml-small.bin"),
     (
@@ -100,7 +113,6 @@ const CPU_DEFAULTS: [(&str, &str); 3] = [
 const UNIX_EDITS: &[(&str, &str)] = &[
     ("models\\", "models/"),
     ("(the settings window does that for you)", "(tray menu > Restart)"),
-    ("download-models.cmd fetches it", "download-models.sh fetches it"),
     ("disk = also saved to %LOCALAPPDATA%\\dictate\\history.txt", "disk = also saved to history.txt next to this file"),
     ("auto (as in Windows)", "auto (as in the system)"),
     (
@@ -123,13 +135,19 @@ const HOTKEY_LINES: &str = "# Push-to-talk key: RCtrl, LCtrl, RAlt, RShift, LShi
 /// Line ending for files people open in a text editor.
 pub const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
-/// The default dictate.ini for this build (the CPU-only build gets a smaller model).
+/// The default dictate.ini for this build (a CPU-only Whisper build gets a smaller model).
+#[cfg(all(windows, not(all(feature = "whisper", not(feature = "cuda")))))]
+pub fn template() -> String {
+    TEMPLATE.to_string()
+}
+
+/// The default dictate.ini for this build (a CPU-only Whisper build gets a smaller model).
+#[cfg(any(not(windows), all(feature = "whisper", not(feature = "cuda"))))]
 pub fn template() -> String {
     let mut t = TEMPLATE.to_string();
-    if !cfg!(feature = "cuda") {
-        for (from, to) in CPU_DEFAULTS {
-            t = t.replace(from, to);
-        }
+    #[cfg(all(feature = "whisper", not(feature = "cuda")))]
+    for (from, to) in CPU_DEFAULTS {
+        t = t.replace(from, to);
     }
     #[cfg(not(windows))]
     for (from, to) in UNIX_EDITS {
@@ -162,8 +180,8 @@ impl Mode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
-    #[default]
     Whisper,
+    #[default]
     TinyAsr,
 }
 
@@ -179,6 +197,46 @@ impl Backend {
         match self {
             Self::Whisper => "whisper",
             Self::TinyAsr => "tinyasr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateMode {
+    Automatic,
+    Ask,
+    Off,
+}
+
+impl UpdateMode {
+    pub fn from_keys(check_updates: bool, auto_update: bool) -> Self {
+        if !check_updates {
+            Self::Off
+        } else if auto_update {
+            Self::Automatic
+        } else {
+            Self::Ask
+        }
+    }
+    pub fn keys(self) -> (bool, bool) {
+        match self {
+            Self::Automatic => (true, true),
+            Self::Ask => (true, false),
+            Self::Off => (false, false),
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Automatic => 0,
+            Self::Ask => 1,
+            Self::Off => 2,
+        }
+    }
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::Automatic,
+            1 => Self::Ask,
+            _ => Self::Off,
         }
     }
 }
@@ -207,6 +265,8 @@ pub struct Config {
     pub microphone: String,
     /// Ask GitHub for a newer version at startup and once a day.
     pub check_updates: bool,
+    /// Install new versions automatically when idle (needs check_updates).
+    pub auto_update: bool,
     pub overlay: Overlay,
     pub mode: Mode,
     pub live_preview: bool,
@@ -282,7 +342,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         model_sha256: None,
         vad_model: None,
         vad_model_sha256: None,
-        backend: Backend::Whisper,
+        backend: Backend::TinyAsr,
         tinyasr_dir: PathBuf::from(TINYASR_DIR_DEFAULT),
         tinyasr_file: None,
         language: "auto".into(),
@@ -292,6 +352,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         hotkey_name: "RCtrl".into(),
         microphone: String::new(),
         check_updates: true,
+        auto_update: true,
         overlay: Overlay::Bottom,
         mode: Mode::Hold,
         live_preview: true,
@@ -320,11 +381,20 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "model_sha256" => c.model_sha256 = (!v.is_empty()).then(|| v.to_ascii_lowercase()),
             "vad_model" => c.vad_model = (!v.is_empty()).then(|| PathBuf::from(v)),
             "vad_model_sha256" => c.vad_model_sha256 = (!v.is_empty()).then(|| v.to_ascii_lowercase()),
-            "backend" => c.backend = Backend::parse(v).ok_or_else(|| bad(k))?,
+            "backend" => {
+                let parsed = Backend::parse(v).ok_or_else(|| bad(k))?;
+                #[cfg(feature = "whisper")]
+                {
+                    c.backend = parsed;
+                }
+                #[cfg(not(feature = "whisper"))]
+                let _ = parsed;
+            }
             "tinyasr_dir" => c.tinyasr_dir = PathBuf::from(v),
             "language" => c.language = v.to_string(),
             "microphone" => c.microphone = v.to_string(),
             "check_updates" => c.check_updates = parse_bool(v).ok_or_else(|| bad(k))?,
+            "auto_update" => c.auto_update = parse_bool(v).ok_or_else(|| bad(k))?,
             "prompt" => c.prompt = v.to_string(),
             "replace" => c.replace.push(Rule::parse(v).ok_or_else(|| {
                 format!("line {}: expected replace = what the model writes => what you want", n + 1)
@@ -484,13 +554,18 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.hotkey, if cfg!(target_os = "macos") { 0xA5 } else { 0xA3 });
         assert_eq!(c.language, "auto");
-        assert!(c.model_sha256.is_some());
+        assert_eq!(c.backend, Backend::TinyAsr);
         assert!(c.replace.is_empty() && c.prompt.is_empty());
+        #[cfg(feature = "whisper")]
+        assert!(c.model_sha256.is_some());
         let mut r = c.clone();
         let base = Path::new(if cfg!(windows) { r"C:\apps\dictate" } else { "/home/u/.local/share/dictate" });
         r.resolve_paths(base);
-        assert!(r.model.starts_with(base.join("models")) && r.model.extension().is_some_and(|e| e == "bin"));
-        assert!(r.vad_model.is_some_and(|v| v.is_absolute()));
+        #[cfg(feature = "whisper")]
+        {
+            assert!(r.model.starts_with(base.join("models")) && r.model.extension().is_some_and(|e| e == "bin"));
+            assert!(r.vad_model.is_some_and(|v| v.is_absolute()));
+        }
         assert!(r.tinyasr_dir.starts_with(base.join("models")) && r.tinyasr_dir.ends_with("tinyasr"));
     }
 
@@ -506,9 +581,16 @@ mod tests {
             assert!(!t.contains('\\') &&!t.contains("LOCALAPPDATA"), "{t}");
             assert!(crate::keys::supported(c.hotkey));
         }
+        #[cfg(feature = "whisper")]
         assert!(c.model.to_string_lossy().starts_with("models"));
+        #[cfg(not(feature = "whisper"))]
+        for key in ["backend =", "model =", "model_sha256 =", "vad_model =", "vad_model_sha256 =", "use_gpu ="] {
+            assert!(!t.contains(key), "template still has {key}");
+        }
+        assert!(c.tinyasr_dir.to_string_lossy().starts_with("models"));
     }
 
+    #[cfg(all(feature = "whisper", not(feature = "cuda")))]
     #[test]
     fn cpu_defaults_apply_to_the_template() {
         for (from, to) in CPU_DEFAULTS {
@@ -516,6 +598,25 @@ mod tests {
             let t = TEMPLATE.replace(from, to);
             assert!(parse(&t).is_ok(), "{to}");
         }
+    }
+
+    #[test]
+    fn old_template_parses() {
+        let old = "model = models\\ggml-large-v3-turbo.bin\n\
+                   model_sha256 = 1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69\n\
+                   vad_model = models\\ggml-silero-v6.2.0.bin\n\
+                   vad_model_sha256 = 2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987\n\
+                   backend = whisper\n\
+                   language = auto\n\
+                   use_gpu = true\n\
+                   threads = 4\n";
+        let c = parse(old).unwrap();
+        assert_eq!(c.language, "auto");
+        assert!(c.auto_update);
+        assert_eq!(c.tinyasr_dir, PathBuf::from(TINYASR_DIR_DEFAULT));
+        assert!(c.model_sha256.is_some() && c.use_gpu);
+        #[cfg(not(feature = "whisper"))]
+        assert_eq!(c.backend, Backend::TinyAsr);
     }
 
     #[test]
@@ -546,7 +647,7 @@ mod tests {
         assert_eq!(Backend::Whisper.as_str(), "whisper");
         assert_eq!(Backend::TinyAsr.as_str(), "tinyasr");
         let c = Config::default();
-        assert_eq!(c.backend, Backend::Whisper);
+        assert_eq!(c.backend, Backend::TinyAsr);
         assert_eq!(c.tinyasr_dir, PathBuf::from(TINYASR_DIR_DEFAULT));
         assert!(c.tinyasr_file.is_none());
         assert!(parse("backend = bogus\n").is_err());
@@ -560,11 +661,28 @@ mod tests {
         let base = Path::new(if cfg!(windows) { r"C:\apps\dictate" } else { "/home/u/.local/share/dictate" });
         r.resolve_paths(base);
         assert!(r.tinyasr_dir.starts_with(base.join("packs")) && r.tinyasr_dir.ends_with("tinyasr"));
-        // Old ini files without the new keys keep Whisper and the default folder.
+        // Old ini files without the new keys end up with TinyASR and the default folder.
         let old = parse("model = models/ggml-small.bin\nlanguage = ru\n").unwrap();
-        assert_eq!(old.backend, Backend::Whisper);
+        assert_eq!(old.backend, Backend::TinyAsr);
         assert_eq!(old.tinyasr_dir, PathBuf::from(TINYASR_DIR_DEFAULT));
         assert!(parse("tinyasr_file = x.tzf\n").is_err());
+    }
+
+    #[test]
+    fn update_mode_maps_two_keys() {
+        for (mode, check, auto) in [
+            (UpdateMode::Automatic, true, true),
+            (UpdateMode::Ask, true, false),
+            (UpdateMode::Off, false, false),
+        ] {
+            assert_eq!(mode.keys(), (check, auto));
+            assert_eq!(UpdateMode::from_keys(check, auto), mode);
+            assert_eq!(UpdateMode::from_index(mode.index()), mode);
+        }
+        // auto_update has no effect when check_updates is false
+        assert_eq!(UpdateMode::from_keys(false, true), UpdateMode::Off);
+        let c = Config::default();
+        assert_eq!(UpdateMode::from_keys(c.check_updates, c.auto_update), UpdateMode::Automatic);
     }
 
     #[test]

@@ -6,7 +6,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/dictate.rc");
     println!("cargo:rerun-if-changed=assets/dictate.ico");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if os == "macos" && std::env::var_os("CARGO_FEATURE_METAL").is_some() {
+    if os == "macos"
+        && std::env::var_os("CARGO_FEATURE_WHISPER").is_some()
+        && std::env::var_os("CARGO_FEATURE_METAL").is_some()
+    {
         link_clang_runtime();
     }
     if os != "windows" {

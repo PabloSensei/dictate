@@ -3,8 +3,8 @@
 //! types). The UI of each platform registers a poster with `set_poster` and
 //! reacts to `UiEvent`s on its own main thread.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -48,10 +48,17 @@ pub enum Update {
     Checking,
     /// Download progress, 0..=100.
     Downloading(String, u32),
+    /// Downloaded and verified, waiting for the app to be idle.
+    Ready(dictate::update::Release, PathBuf),
+    Installing(dictate::update::Release),
 }
 
 /// Set on the new process when restarting: the session history comes on stdin.
 const HANDOFF_ENV: &str = "DICTATE_HISTORY_HANDOFF";
+/// Set by the updater script on the new process; history is then read from the update file.
+const UPDATE_RESTART_ENV: &str = "DICTATE_UPDATE_RESTART";
+/// Set by the updater script for the one quiet "updated" notification.
+const UPDATED_TO_ENV: &str = "DICTATE_UPDATED_TO";
 
 /// True while the settings window records a new hotkey: the hotkey thread ignores keys.
 pub static HOTKEY_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -60,9 +67,20 @@ pub struct Shared {
     pub cfg: Config,
     pub cfg_path: PathBuf,
     pub ready: AtomicBool,
+    /// Downloading a missing speech model (shown in the status/tooltip).
+    pub downloading: AtomicBool,
+    pub download_pct: AtomicU32,
     /// Hotkey held past min_hold: a real dictation, not a Ctrl+C.
     pub recording: AtomicBool,
+    /// Microphone open (even during the short hold before the bubble shows).
+    pub mic_open: AtomicBool,
     pub pending: AtomicUsize,
+    pub settings_open: AtomicBool,
+    pub menu_open: AtomicBool,
+    /// Set when the attempt record says a previous automatic install did not stick.
+    pub auto_update_blocked: AtomicBool,
+    /// When the last dictation finished (for automatic update idling).
+    pub last_dictation_end: Mutex<Option<Instant>>,
     pub error: Mutex<Option<String>>,
     pub last: Mutex<String>,
     /// Live preview text for the bubble caption.
@@ -130,31 +148,63 @@ fn note(text: String) {
     post(UiEvent::Note);
 }
 
-/// Background update checks: soon after start, then once a day (if `check_updates`).
+/// Background update checks: soon after start, then every 24 h (30 min after a failure).
 pub fn start_update_checks() {
-    if !shared().cfg.check_updates {
+    let sh = shared();
+    let current = dictate::update::current_version();
+    if let Some(rec) = dictate::update::reconcile_attempt(&current) {
+        sh.auto_update_blocked.store(true, Ordering::Release);
+        log::write(&format!(
+            "auto-update skipped: {rec} was attempted before, but this is still {current}; asking instead"
+        ));
+    }
+    if !sh.cfg.check_updates {
         return;
     }
     let _ = thread::Builder::new().name("update-check".into()).spawn(|| {
         thread::sleep(Duration::from_secs(8));
         loop {
-            check_updates(false);
-            thread::sleep(Duration::from_secs(24 * 3600));
+            let ok = check_updates(false);
+            let wait = if ok { 24 * 3600 } else { 30 * 60 };
+            thread::sleep(Duration::from_secs(wait));
         }
     });
 }
 
 /// From the menu: check now and always say what came out.
 pub fn check_updates_now() {
-    let _ = thread::Builder::new().name("update-check".into()).spawn(|| check_updates(true));
+    let _ = thread::Builder::new().name("update-check".into()).spawn(|| {
+        check_updates(true);
+    });
 }
 
-fn check_updates(manual: bool) {
+fn auto_update_allowed(sh: &Shared) -> bool {
+    // macOS builds are ad-hoc signed: every update asks for Accessibility and Input
+    // Monitoring again, so a silent update would break the hotkey. auto_update has no
+    // effect there; the app keeps asking as before.
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    if !sh.cfg.check_updates || !sh.cfg.auto_update {
+        return false;
+    }
+    if sh.auto_update_blocked.load(Ordering::Acquire) {
+        log::write("auto-update skipped: a previous attempt did not install; asking instead");
+        return false;
+    }
+    if !dictate::update::install_location_writable() {
+        log::write("auto-update skipped: install folder is not writable; asking instead");
+        return false;
+    }
+    true
+}
+
+fn check_updates(manual: bool) -> bool {
     let sh = shared();
     {
         let mut u = sh.update.lock().unwrap();
-        if matches!(*u, Update::Downloading(..)) {
-            return;
+        if matches!(*u, Update::Downloading(..) | Update::Ready(..) | Update::Installing(..)) {
+            return true;
         }
         if manual {
             *u = Update::Checking;
@@ -163,19 +213,27 @@ fn check_updates(manual: bool) {
     post(UiEvent::UpdateState);
     let current = dictate::update::current_version();
     let result = dictate::update::check(&current);
-    let found = match result {
+    let (ok, found) = match result {
         Ok(Some(rel)) => {
+            if auto_update_allowed(sh) {
+                log::write(&format!("update available: {} (automatic)", rel.version));
+                let version = rel.version.clone();
+                *sh.update.lock().unwrap() = Update::Downloading(version, 0);
+                post(UiEvent::UpdateState);
+                let _ = thread::Builder::new().name("update".into()).spawn(move || auto_update_download(rel));
+                return true;
+            }
             log::write(&format!("update available: {}", rel.version));
             let new = !matches!(&*sh.update.lock().unwrap(), Update::Available(r) if r.version == rel.version);
             *sh.update.lock().unwrap() = Update::Available(rel);
-            new || manual
+            (true, new || manual)
         }
         Ok(None) => {
             *sh.update.lock().unwrap() = Update::None;
             if manual {
                 note(i18n::fill(t(T::UpdLatest), &[("v", &current)]));
             }
-            false
+            (true, false)
         }
         Err(e) => {
             log::write(&e);
@@ -183,13 +241,14 @@ fn check_updates(manual: bool) {
             if manual {
                 note(format!("{}: {e}", t(T::UpdFailed)));
             }
-            false
+            (false, false)
         }
     };
     post(UiEvent::UpdateState);
     if found {
         post(UiEvent::UpdateFound);
     }
+    ok
 }
 
 /// The version an update is available for, if any.
@@ -203,7 +262,8 @@ pub fn update_available() -> Option<String> {
 /// Menu label for the update item and whether it can be clicked.
 pub fn update_menu_label() -> (String, bool) {
     match &*shared().update.lock().unwrap() {
-        Update::Available(r) => (i18n::fill(t(T::MenuUpdateTo), &[("v", &r.version)]), true),
+        Update::Available(r) | Update::Ready(r, _) => (i18n::fill(t(T::MenuUpdateTo), &[("v", &r.version)]), true),
+        Update::Installing(r) => (i18n::fill(t(T::MenuUpdateTo), &[("v", &r.version)]), false),
         Update::Downloading(_, p) => (i18n::fill(t(T::UpdDownloading), &[("p", &p.to_string())]), false),
         Update::Checking => (format!("{}…", t(T::MenuCheckUpdates)), false),
         Update::None => (format!("{}…", t(T::MenuCheckUpdates)), true),
@@ -212,15 +272,92 @@ pub fn update_menu_label() -> (String, bool) {
 
 /// The update menu item was clicked: install the found version, or check for one.
 pub fn update_clicked() {
-    let rel = match &*shared().update.lock().unwrap() {
-        Update::Available(r) => r.clone(),
-        Update::None => {
-            check_updates_now();
-            return;
+    let found = {
+        let sh = shared();
+        let u = sh.update.lock().unwrap();
+        match &*u {
+            Update::Available(r) => Some((r.clone(), None)),
+            Update::Ready(r, p) => Some((r.clone(), Some(p.clone()))),
+            Update::None => None,
+            _ => return,
         }
-        _ => return,
     };
-    let _ = thread::Builder::new().name("update".into()).spawn(move || install_update(rel));
+    let Some((rel, cached)) = found else {
+        check_updates_now();
+        return;
+    };
+    let _ = thread::Builder::new().name("update".into()).spawn(move || {
+        if let Some(archive) = cached {
+            if claim_ready(&rel, &archive) {
+                finish_update(rel, archive, true);
+            }
+        } else {
+            install_update(rel);
+        }
+    });
+}
+
+fn claim_ready(rel: &dictate::update::Release, archive: &Path) -> bool {
+    let sh = shared();
+    let mut u = sh.update.lock().unwrap();
+    if matches!(&*u, Update::Ready(r, p) if r.version == rel.version && p.as_path() == archive) {
+        *u = Update::Installing(rel.clone());
+        true
+    } else {
+        false
+    }
+}
+
+fn update_can_install() -> bool {
+    let sh = shared();
+    let since = sh.last_dictation_end.lock().unwrap().map(|t| t.elapsed());
+    dictate::update::can_auto_install(
+        sh.recording.load(Ordering::Acquire) || sh.mic_open.load(Ordering::Acquire),
+        sh.pending.load(Ordering::Acquire),
+        sh.settings_open.load(Ordering::Acquire),
+        sh.menu_open.load(Ordering::Acquire),
+        since,
+    )
+}
+
+fn auto_update_download(rel: dictate::update::Release) {
+    let sh = shared();
+    let version = rel.version.clone();
+    let set = |p: u32| {
+        *sh.update.lock().unwrap() = Update::Downloading(version.clone(), p);
+        post(UiEvent::UpdateState);
+    };
+    set(0);
+    log::write(&format!("downloading update {} automatically", rel.version));
+    match dictate::update::download(&rel, &|p| {
+        let changed = !matches!(&*sh.update.lock().unwrap(), Update::Downloading(_, q) if *q == p);
+        if changed {
+            set(p);
+        }
+    }) {
+        Ok(archive) => {
+            *sh.update.lock().unwrap() = Update::Ready(rel.clone(), archive.clone());
+            post(UiEvent::UpdateState);
+            log::write("update downloaded, waiting for idle");
+            loop {
+                if !matches!(&*sh.update.lock().unwrap(), Update::Ready(r, p) if r.version == rel.version && *p == archive) {
+                    return;
+                }
+                if update_can_install() {
+                    if claim_ready(&rel, &archive) {
+                        finish_update(rel, archive, true);
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+        Err(e) => {
+            *sh.update.lock().unwrap() = Update::Available(rel);
+            post(UiEvent::UpdateState);
+            set_error(format!("{}: {e}", t(T::UpdFailed)));
+        }
+    }
 }
 
 fn install_update(rel: dictate::update::Release) {
@@ -237,14 +374,45 @@ fn install_update(rel: dictate::update::Release) {
         if changed {
             set(p);
         }
-    })
-    .and_then(|archive| dictate::update::install(&archive));
+    });
+    match result {
+        Ok(archive) => finish_update(rel, archive, false),
+        Err(e) => {
+            *sh.update.lock().unwrap() = Update::Available(rel);
+            post(UiEvent::UpdateState);
+            set_error(format!("{}: {e}", t(T::UpdFailed)));
+        }
+    }
+}
+
+fn finish_update(rel: dictate::update::Release, archive: PathBuf, notify: bool) {
+    let sh = shared();
+    if let Err(e) = dictate::update::record_attempt(&rel.version) {
+        log::write(&format!("update attempt record failed: {e}"));
+        *sh.update.lock().unwrap() = Update::Available(rel);
+        post(UiEvent::UpdateState);
+        set_error(format!("{}: {e}", t(T::UpdFailed)));
+        return;
+    }
+    if sh.history.mode() == history::Mode::Session {
+        let entries = sh.history.entries();
+        if entries.is_empty() {
+            dictate::update::clear_handoff();
+        } else if let Err(e) = dictate::update::write_handoff(&history::encode_all(&entries)) {
+            log::write(&format!("update history handoff failed: {e}"));
+        }
+    } else {
+        dictate::update::clear_handoff();
+    }
+    log::write(&format!("installing update {}", rel.version));
+    let result = dictate::update::install_with(&archive, notify.then_some(rel.version.as_str()));
     match result {
         Ok(()) => {
             log::write("update ready, restarting");
             post(UiEvent::QuitForUpdate);
         }
         Err(e) => {
+            dictate::update::clear_handoff();
             *sh.update.lock().unwrap() = Update::Available(rel);
             post(UiEvent::UpdateState);
             set_error(format!("{}: {e}", t(T::UpdFailed)));
@@ -256,15 +424,19 @@ pub fn take_clipboard_text() -> Option<String> {
     shared().to_clipboard.lock().unwrap().take()
 }
 
-/// After a restart: the previous process's session history, piped on stdin.
+/// After a restart: the previous process's session history, piped on stdin (settings
+/// restart) or read once from the update work file (update restart).
 /// Call first thing in `main`.
 pub fn take_handoff() -> Vec<Entry> {
-    if std::env::var_os(HANDOFF_ENV).is_none() {
-        return Vec::new();
+    if std::env::var_os(HANDOFF_ENV).is_some() {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
+        return history::decode_all(&s);
     }
-    let mut s = String::new();
-    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
-    history::decode_all(&s)
+    if std::env::var_os(UPDATE_RESTART_ENV).is_some() {
+        return dictate::update::take_handoff_file().map(|s| history::decode_all(&s)).unwrap_or_default();
+    }
+    Vec::new()
 }
 
 /// Sets up the shared state. The caller has loaded the config and set the UI language.
@@ -285,8 +457,15 @@ pub fn init(cfg: Config, cfg_path: PathBuf, carried: Vec<Entry>) {
         cfg,
         cfg_path,
         ready: AtomicBool::new(false),
+        downloading: AtomicBool::new(false),
+        download_pct: AtomicU32::new(0),
         recording: AtomicBool::new(false),
+        mic_open: AtomicBool::new(false),
         pending: AtomicUsize::new(0),
+        settings_open: AtomicBool::new(false),
+        menu_open: AtomicBool::new(false),
+        auto_update_blocked: AtomicBool::new(false),
+        last_dictation_end: Mutex::new(None),
         error: Mutex::new(None),
         last: Mutex::new(String::new()),
         preview: Mutex::new(String::new()),
@@ -301,9 +480,23 @@ pub fn init(cfg: Config, cfg_path: PathBuf, carried: Vec<Entry>) {
 
 /// Starts the engine and hotkey threads. Call after `init` and `set_poster`.
 pub fn start_threads() {
+    if let Ok(v) = std::env::var(UPDATED_TO_ENV)
+        && !v.is_empty()
+    {
+        note(i18n::fill(t(T::UpdInstalled), &[("v", &v)]));
+    }
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let _ = thread::Builder::new().name("engine".into()).spawn(move || engine_thread(rx));
     let _ = thread::Builder::new().name("hotkey".into()).spawn(move || hotkey_thread(tx));
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn set_settings_open(open: bool) {
+    shared().settings_open.store(open, Ordering::Release);
+}
+
+pub fn set_menu_open(open: bool) {
+    shared().menu_open.store(open, Ordering::Release);
 }
 
 /// Interface language picked from the tray menu: "auto" or a code. Saved to dictate.ini.
@@ -320,7 +513,7 @@ pub fn set_ui_language(code: &str) {
 /// Microphone picked from the tray menu ("" = system default): used from the next
 /// dictation on and saved to dictate.ini. (Windows saves it from the settings window.)
 /// Recognizer picked from a menu: saved to dictate.ini; the engine reloads after a restart.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, not(feature = "whisper")), allow(dead_code))]
 pub fn set_backend(backend: &str) -> Result<(), String> {
     let sh = shared();
     config::save(&sh.cfg_path, &[("backend", backend.to_string())])
@@ -365,6 +558,10 @@ pub fn current_look() -> (Look, String) {
     if sh.pending.load(Ordering::Acquire) > 0 {
         return (Look::Busy, t(T::StBusy).into());
     }
+    if sh.downloading.load(Ordering::Acquire) {
+        let p = sh.download_pct.load(Ordering::Relaxed).min(100).to_string();
+        return (Look::Loading, i18n::fill(t(T::StDownloading), &[("p", &p)]));
+    }
     if let Some(e) = sh.error.lock().unwrap().as_ref()
         && !sh.ready.load(Ordering::Acquire)
     {
@@ -389,13 +586,75 @@ pub fn bubble_phase() -> Option<dictate::bubble::Phase> {
     }
 }
 
+fn set_download_progress(v: Option<u32>) {
+    let sh = shared();
+    if let Some(p) = v {
+        let p = p.min(100);
+        let changed = !sh.downloading.load(Ordering::Acquire) || sh.download_pct.load(Ordering::Relaxed) != p;
+        sh.downloading.store(true, Ordering::Release);
+        sh.download_pct.store(p, Ordering::Relaxed);
+        if changed {
+            post(UiEvent::Refresh);
+        }
+    } else if sh.downloading.swap(false, Ordering::AcqRel) {
+        sh.download_pct.store(0, Ordering::Relaxed);
+        post(UiEvent::Refresh);
+    }
+}
+
+fn uses_tinyasr(cfg: &Config) -> bool {
+    #[cfg(feature = "whisper")]
+    {
+        cfg.backend == config::Backend::TinyAsr
+    }
+    #[cfg(not(feature = "whisper"))]
+    {
+        let _ = cfg;
+        true
+    }
+}
+
+fn prepare_tinyasr(sh: &Shared) {
+    let system = i18n::system_code();
+    let ui = i18n::get().code();
+    let kb = i18n::keyboard_codes();
+    let kb_refs: Vec<&str> = kb.iter().map(String::as_str).collect();
+    loop {
+        *sh.error.lock().unwrap() = None;
+        let res = dictate::tinyasr_packs::ensure(
+            &sh.cfg.tinyasr_dir,
+            &sh.cfg.language,
+            &system,
+            ui,
+            &kb_refs,
+            &|p| set_download_progress(Some(p)),
+        );
+        set_download_progress(None);
+        match res {
+            Ok(()) => {
+                log::write("speech models ready");
+                return;
+            }
+            Err(e) => {
+                set_error(format!("{}:\n{e}", t(T::ModelDownloadFailed)));
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
 fn engine_thread(rx: Receiver<Vec<f32>>) {
     let sh = shared();
     let t0 = Instant::now();
     #[cfg(unix)]
-    if let Some(hint) = crate::unix::missing_model_hint(&sh.cfg) {
+    if !uses_tinyasr(&sh.cfg)
+        && let Some(hint) = crate::unix::missing_model_hint(&sh.cfg)
+    {
         set_error(hint);
         return;
+    }
+    if uses_tinyasr(&sh.cfg) && sh.cfg.tinyasr_file.is_none() {
+        prepare_tinyasr(sh);
     }
     let mut engine = match Engine::load(&sh.cfg) {
         Ok(e) => e,
@@ -485,6 +744,7 @@ fn engine_thread(rx: Receiver<Vec<f32>>) {
             }
         };
         *sh.last.lock().unwrap() = status;
+        *sh.last_dictation_end.lock().unwrap() = Some(Instant::now());
         sh.pending.fetch_sub(1, Ordering::AcqRel);
         post(UiEvent::Refresh);
     }
@@ -507,7 +767,8 @@ fn hotkey_thread(tx: Sender<Vec<f32>>) {
     loop {
         thread::sleep(Duration::from_millis(15));
         let paused = HOTKEY_PAUSED.load(Ordering::Acquire);
-        let down = !paused && keys::down(vk);
+        let ready = sh.ready.load(Ordering::Acquire);
+        let down = ready && !paused && keys::down(vk);
         if is_alt && down && !was_down {
             inject::mask_alt_menu(); // releasing Alt must not open the app's menu bar
         }
@@ -518,7 +779,10 @@ fn hotkey_thread(tx: Sender<Vec<f32>>) {
         for ev in trig.tick(Instant::now(), down, other, esc) {
             match ev {
                 Event::Start => match Recorder::start(sh.cfg.max_record_s, &sh.microphone.lock().unwrap().clone()) {
-                    Ok(r) => rec = Some(r),
+                    Ok(r) => {
+                        rec = Some(r);
+                        sh.mic_open.store(true, Ordering::Release);
+                    }
                     Err(e) => {
                         trig.abort();
                         set_error(e);
@@ -534,6 +798,7 @@ fn hotkey_thread(tx: Sender<Vec<f32>>) {
                 Event::Finish | Event::Cancel => {
                     let Some(r) = rec.take() else { continue };
                     sh.recording.store(false, Ordering::Release);
+                    sh.mic_open.store(false, Ordering::Release);
                     match r.stop() {
                         Ok(pcm) if ev == Event::Finish => {
                             sh.pending.fetch_add(1, Ordering::AcqRel);

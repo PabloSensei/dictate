@@ -35,6 +35,7 @@ const TAG_AUTOSTART: isize = 5;
 const TAG_ACCESSIBILITY: isize = 6;
 const TAG_UPDATE: isize = 7;
 const TAG_LANG: isize = 100; // 100 = system, 101.. = i18n::LANGS
+#[cfg(feature = "whisper")]
 const TAG_BACKEND: isize = 300; // 300 = whisper, 301 = tinyasr
 const TAG_MIC: isize = 500; // 500 = system default, 501.. = MIC_NAMES
 const TAG_HISTORY: isize = 1000;
@@ -88,7 +89,13 @@ define_class!(
     unsafe impl NSMenuDelegate for Controller {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
+            app::set_menu_open(true);
             build_menu(menu, self);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            app::set_menu_open(false);
         }
     }
 );
@@ -531,10 +538,13 @@ fn build_menu(menu: &NSMenu, c: &Controller) {
         }
     });
 
-    let backend = sh.cfg.backend;
-    let backends = add_submenu(menu, t(T::Recognizer));
-    add_item(&backends, c, t(T::RecognizerWhisper), TAG_BACKEND, true, backend == config::Backend::Whisper);
-    add_item(&backends, c, t(T::RecognizerTinyAsr), TAG_BACKEND + 1, true, backend == config::Backend::TinyAsr);
+    #[cfg(feature = "whisper")]
+    {
+        let backend = sh.cfg.backend;
+        let backends = add_submenu(menu, t(T::Recognizer));
+        add_item(&backends, c, t(T::RecognizerWhisper), TAG_BACKEND, true, backend == config::Backend::Whisper);
+        add_item(&backends, c, t(T::RecognizerTinyAsr), TAG_BACKEND + 1, true, backend == config::Backend::TinyAsr);
+    }
 
     let auto_on = std::env::current_exe().is_ok_and(|e| autostart::is_enabled(&e));
     add_item(menu, c, &plain(t(T::MenuAutostartLogin)), TAG_AUTOSTART, true, auto_on);
@@ -589,6 +599,7 @@ fn on_menu(tag: isize) {
             app::set_ui_language(code);
             with_ui(|ui| ui.refresh_item());
         }
+        #[cfg(feature = "whisper")]
         n if n == TAG_BACKEND || n == TAG_BACKEND + 1 => {
             let code = if n == TAG_BACKEND { "whisper" } else { "tinyasr" };
             let Some(target) = config::Backend::parse(code) else { return };

@@ -56,20 +56,137 @@ fn from_tag(tag: &str) -> Lang {
     }
 }
 
+/// Windows primary LANGID -> language code.
 #[cfg(windows)]
-fn system_lang() -> Lang {
-    let primary = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF;
+pub fn langid_code(primary: u16) -> &'static str {
     match primary {
-        0x19 | 0x23 | 0x3F | 0x40 => Lang::Ru, // ru, be, kk, ky
-        0x15 => Lang::Pl,
-        0x22 => Lang::Uk,
-        _ => Lang::En,
+        0x01 => "ar",
+        0x02 => "bg",
+        0x04 => "zh",
+        0x05 => "cs",
+        0x06 => "da",
+        0x07 => "de",
+        0x08 => "el",
+        0x09 => "en",
+        0x0a => "es",
+        0x0b => "fi",
+        0x0c => "fr",
+        0x0d => "he",
+        0x0e => "hu",
+        0x0f => "is",
+        0x10 => "it",
+        0x11 => "ja",
+        0x12 => "ko",
+        0x13 => "nl",
+        0x14 => "no",
+        0x15 => "pl",
+        0x16 => "pt",
+        0x18 => "ro",
+        0x19 => "ru",
+        0x1a => "sr",
+        0x1b => "sk",
+        0x1c => "sq",
+        0x1d => "sv",
+        0x1e => "th",
+        0x1f => "tr",
+        0x20 => "ur",
+        0x21 => "id",
+        0x22 => "uk",
+        0x23 => "be",
+        0x24 => "sl",
+        0x25 => "et",
+        0x26 => "lv",
+        0x27 => "lt",
+        0x28 => "tg",
+        0x29 => "fa",
+        0x2a => "vi",
+        0x2b => "hy",
+        0x2c => "az",
+        0x2f => "mk",
+        0x36 => "af",
+        0x37 => "ka",
+        0x39 => "hi",
+        0x3e => "ms",
+        0x3f => "kk",
+        0x40 => "ky",
+        0x42 => "tk",
+        0x43 => "uz",
+        0x44 => "tt",
+        0x45 => "bn",
+        0x46 => "pa",
+        0x47 => "gu",
+        0x48 => "or",
+        0x49 => "ta",
+        0x4a => "te",
+        0x4b => "kn",
+        0x4c => "ml",
+        0x4d => "as",
+        0x4e => "mr",
+        0x50 => "mn",
+        0x53 => "km",
+        0x54 => "lo",
+        0x55 => "my",
+        0x5b => "si",
+        0x5e => "am",
+        _ => "en",
     }
+}
+
+/// The system UI language as a plain base code such as "en" or "ru".
+pub fn system_code() -> String {
+    #[cfg(windows)]
+    {
+        let primary = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF;
+        langid_code(primary).to_string()
+    }
+    #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"))))]
+    {
+        base_tag(&system_tag())
+    }
+}
+
+/// The languages of the installed keyboard layouts (Windows only; empty elsewhere).
+#[cfg(windows)]
+pub fn keyboard_codes() -> Vec<String> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyboardLayoutList(n: i32, list: *mut isize) -> i32;
+    }
+    unsafe {
+        let n = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if n <= 0 {
+            return Vec::new();
+        }
+        let mut list = vec![0isize; n as usize];
+        let got = GetKeyboardLayoutList(n, list.as_mut_ptr());
+        if got <= 0 {
+            return Vec::new();
+        }
+        list.truncate(got as usize);
+        list.into_iter()
+            .map(|hkl| langid_code(((hkl as u32 & 0xFFFF) as u16) & 0x3FF).to_string())
+            .collect()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn keyboard_codes() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"))))]
+fn base_tag(tag: &str) -> String {
+    let base = tag.split(['-', '_', '.', '@']).next().unwrap_or("").to_ascii_lowercase();
+    if base.is_empty() { "en".into() } else { base }
+}
+
+fn system_lang() -> Lang {
+    from_tag(&system_code())
 }
 
 /// The first language in System Settings > General > Language & Region.
 #[cfg(target_os = "macos")]
-fn system_lang() -> Lang {
+fn system_tag() -> String {
     use std::ffi::c_void;
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -83,7 +200,7 @@ fn system_lang() -> Lang {
     unsafe {
         let arr = CFLocaleCopyPreferredLanguages();
         if arr.is_null() {
-            return Lang::En;
+            return String::new();
         }
         let mut buf = [0u8; 64];
         let tag = if CFArrayGetCount(arr) > 0
@@ -95,21 +212,21 @@ fn system_lang() -> Lang {
             String::new()
         };
         CFRelease(arr);
-        from_tag(&tag)
+        tag
     }
 }
 
 /// LANGUAGE / LC_ALL / LC_MESSAGES / LANG, as gettext reads them.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn system_lang() -> Lang {
+fn system_tag() -> String {
     for var in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(v) = std::env::var(var)
             && let Some(first) = v.split(':').next().filter(|f| !f.is_empty() && *f != "C" && *f != "POSIX")
         {
-            return from_tag(first);
+            return first.to_string();
         }
     }
-    Lang::En
+    String::new()
 }
 
 macro_rules! texts {
@@ -139,6 +256,7 @@ texts! {
     StListening => ["слушаю…", "listening…", "słucham…", "слухаю…"],
     StBusy => ["распознаю…", "recognizing…", "rozpoznaję…", "розпізнаю…"],
     StLoading => ["загружаю модель…", "loading the model…", "ładuję model…", "завантажую модель…"],
+    StDownloading => ["Загрузка модели речи… {p}%", "Downloading the speech model… {p}%", "Pobieranie modelu mowy… {p}%", "Завантаження моделі мовлення… {p}%"],
     StError => ["ошибка", "error", "błąd", "помилка"],
     StIdleHold => ["держи {key} и говори", "hold {key} and speak", "przytrzymaj {key} i mów", "тримай {key} і говори"],
     StIdleToggle => ["нажми {key} и говори", "press {key} and speak", "naciśnij {key} i mów", "натисни {key} і говори"],
@@ -159,6 +277,7 @@ texts! {
     AlreadyRunning => ["Диктовка уже запущена (значок в трее).", "Dictation is already running (tray icon).", "Dyktowanie już działa (ikona w zasobniku).", "Диктування вже запущене (значок у треї)."],
     ConfigError => ["Ошибка в настройках", "Settings error", "Błąd w ustawieniach", "Помилка в налаштуваннях"],
     ModelFailed => ["Модель не загрузилась", "The model failed to load", "Nie udało się wczytać modelu", "Модель не завантажилася"],
+    ModelDownloadFailed => ["Не удалось скачать модель речи", "Could not download the speech model", "Nie udało się pobrać modelu mowy", "Не вдалося завантажити модель мовлення"],
     SaveFailed => ["Не удалось сохранить", "Could not save", "Nie udało się zapisać", "Не вдалося зберегти"],
     // settings window
     SettingsTitle => ["Настройки диктовки", "Dictation Settings", "Ustawienia dyktowania", "Налаштування диктування"],
@@ -166,8 +285,12 @@ texts! {
     SecRecognition => ["Распознавание", "Recognition", "Rozpoznawanie", "Розпізнавання"],
     SecInterface => ["Интерфейс", "Interface", "Interfejs", "Інтерфейс"],
     Hotkey => ["Клавиша", "Shortcut key", "Klawisz", "Клавіша"],
-    UpdCheck => ["Проверять обновления", "Check for updates", "Sprawdzaj aktualizacje", "Перевіряти оновлення"],
-    UpdCheckSub => ["При запуске спрашивает GitHub о новой версии", "Asks GitHub for a new version at startup", "Przy starcie pyta GitHub o nową wersję", "Під час запуску питає GitHub про нову версію"],
+    UpdCheck => ["Обновления", "Updates", "Aktualizacje", "Оновлення"],
+    UpdCheckSub => ["Ставит сам, когда вы не диктуете", "Installs itself when you're idle", "Instaluje sam, gdy nie dyktujesz", "Ставить сам, коли ви не диктуєте"],
+    UpdAuto => ["Автоматически", "Automatic", "Automatycznie", "Автоматично"],
+    UpdAskMode => ["Спрашивать", "Ask", "Pytaj", "Питати"],
+    UpdOff => ["Выкл.", "Off", "Wył.", "Вимк."],
+    UpdInstalled => ["Диктовка обновлена до {v}", "Dictate was updated to {v}", "Dyktowanie zaktualizowano do {v}", "Диктування оновлено до {v}"],
     MenuCheckUpdates => ["Проверить обновления", "Check for updates", "Sprawdź aktualizacje", "Перевірити оновлення"],
     MenuUpdateTo => ["Обновить до {v}", "Update to {v}", "Zaktualizuj do {v}", "Оновити до {v}"],
     UpdAvailable => ["Доступна версия {v}. Обновить можно из меню в трее.", "Version {v} is available. Update from the tray menu.", "Dostępna jest wersja {v}. Zaktualizuj z menu w zasobniku.", "Доступна версія {v}. Оновити можна з меню в треї."],
@@ -315,6 +438,9 @@ mod tests {
             for l in LANGS {
                 assert!(!tr(k, l).is_empty(), "{k:?} empty in {l:?}");
             }
+        }
+        for l in LANGS {
+            assert!(tr(T::UpdCheckSub, l).chars().count() <= 36, "updates subtitle too long in {l:?}");
         }
     }
 

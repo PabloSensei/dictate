@@ -36,6 +36,8 @@ pub mod tinyasr_packs;
 pub mod trigger;
 pub mod update;
 pub mod wav;
+#[cfg(feature = "whisper")]
+pub mod whisper;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

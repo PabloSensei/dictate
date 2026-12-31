@@ -9,12 +9,15 @@
 //! and a small script waits for the app to quit, copies the new files over the old ones
 //! (dictate.ini and models stay), and starts the new version.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const REPO: &str = "PabloSensei/dictate";
+const ATTEMPT_FILE: &str = "auto-attempt.txt";
+const HANDOFF_FILE: &str = "history-handoff.txt";
+const UPDATE_IDLE: Duration = Duration::from_secs(60);
 
 /// This build's version. `DICTATE_FAKE_VERSION` pretends to be another one, to test
 /// updating from an older release.
@@ -67,7 +70,7 @@ pub fn is_prerelease(v: &str) -> bool {
 /// The end of the archive name for this very build.
 pub fn asset_suffix() -> &'static str {
     if cfg!(windows) {
-        if cfg!(feature = "cuda") { "-windows-x64-cuda.zip" } else { "-windows-x64-cpu.zip" }
+        if cfg!(feature = "cuda") { "-windows-x64-cuda.zip" } else { "-windows-x64.zip" }
     } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { "-macos-arm64.zip" } else { "-macos-x86_64.zip" }
     } else {
@@ -75,22 +78,11 @@ pub fn asset_suffix() -> &'static str {
     }
 }
 
-fn curl() -> Command {
-    let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-    c.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c
-}
-
 /// Asks GitHub for the newest release this copy can update to. Pre-releases count only
 /// when this copy is a pre-release itself. `None` = up to date.
 pub fn check(current: &str) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=20");
-    let out = curl()
+    let out = crate::download::curl()
         .args(["-fsSL", "--max-time", "20", "-H", "Accept: application/vnd.github+json", "-A", "dictate-update-check"])
         .arg(&url)
         .output()
@@ -146,9 +138,108 @@ pub fn pick(releases: Vec<Release>, current: &str) -> Option<Release> {
         .max_by(|a, b| version_key(&a.version).cmp(&version_key(&b.version)))
 }
 
+/// Whether an automatic update may install right now.
+pub fn can_auto_install(
+    recording: bool,
+    pending: usize,
+    settings_open: bool,
+    menu_open: bool,
+    since_last: Option<Duration>,
+) -> bool {
+    !recording
+        && pending == 0
+        && !settings_open
+        && !menu_open
+        && since_last.is_none_or(|d| d >= UPDATE_IDLE)
+}
+
+/// True when a previous automatic attempt recorded `recorded` and the running
+/// version is still older, so the same update must not loop.
+pub fn attempt_blocks(recorded: Option<&str>, current: &str) -> bool {
+    recorded.is_some_and(|v| is_newer(v, current))
+}
+
 /// Where updates are unpacked before they replace the app.
 fn work_dir() -> PathBuf {
     std::env::temp_dir().join("dictate-update")
+}
+
+/// Reads the attempt record: returns the blocked version, or cleans the record.
+pub fn reconcile_attempt(current: &str) -> Option<String> {
+    let path = work_dir().join(ATTEMPT_FILE);
+    let Ok(s) = std::fs::read_to_string(&path) else {
+        return None;
+    };
+    let recorded = s.trim();
+    if attempt_blocks(Some(recorded), current) {
+        return Some(recorded.to_string());
+    }
+    let _ = std::fs::remove_file(&path);
+    None
+}
+
+/// Records the version being installed before an update restarts the app.
+pub fn record_attempt(version: &str) -> Result<(), String> {
+    let dir = work_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(ATTEMPT_FILE);
+    std::fs::write(&path, version).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// We need write access to where the updater will replace files.
+pub fn install_location_writable() -> bool {
+    let Ok(target) = install_target() else {
+        return false;
+    };
+    let dir = if cfg!(target_os = "macos") { target.parent() } else { Some(target.as_path()) };
+    let Some(dir) = dir else {
+        return false;
+    };
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path = dir.join(format!(".dictate-write-test-{}-{nanos}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Writes the session history for the post-update process, readable by the user only.
+pub fn write_handoff(data: &str) -> Result<(), String> {
+    let dir = work_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(HANDOFF_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(data.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads the post-update history file once and deletes it.
+pub fn take_handoff_file() -> Option<String> {
+    let path = work_dir().join(HANDOFF_FILE);
+    if !path.exists() {
+        return None;
+    }
+    let data = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    data
+}
+
+pub fn clear_handoff() {
+    let _ = std::fs::remove_file(work_dir().join(HANDOFF_FILE));
 }
 
 /// Downloads this build's archive and checks its SHA-256. `progress` gets 0..=100.
@@ -161,61 +252,23 @@ pub fn download(rel: &Release, progress: &dyn Fn(u32)) -> Result<PathBuf, String
     let file = dir.join(&name);
 
     let expected = {
-        let out = curl().args(["-fsSL", "--max-time", "30"]).arg(&sha_url).output().map_err(|e| e.to_string())?;
+        let out = crate::download::curl()
+            .args(["-fsSL", "--max-time", "30"])
+            .arg(&sha_url)
+            .output()
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err("can't download the checksum".into());
         }
         String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_ascii_lowercase()
     };
-    let mut child = curl()
-        .args(["-fsSL", "--retry", "3", "-o"])
-        .arg(&file)
-        .arg(&url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("can't run curl: {e}"))?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    let mut err = String::new();
-                    if let Some(mut s) = child.stderr.take() {
-                        let _ = std::io::Read::read_to_string(&mut s, &mut err);
-                    }
-                    return Err(format!("download failed: {}", err.trim()));
-                }
-                break;
-            }
-            Ok(None) => {
-                let got = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-                progress(((got * 100) / size.max(1)).min(99) as u32);
-                std::thread::sleep(std::time::Duration::from_millis(400));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    progress(100);
-    let got = sha256_file(&file)?;
+    crate::download::fetch(&url, &file, Some(size), None, progress)?;
+    let got = crate::engine::sha256_file(&file)?;
     if got != expected {
         let _ = std::fs::remove_file(&file);
         return Err(format!("the download is damaged (SHA-256 {got}, expected {expected})"));
     }
     Ok(file)
-}
-
-fn sha256_file(p: &Path) -> Result<String, String> {
-    let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = std::io::Read::read(&mut f, &mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Unpacks the archive into the work folder; returns the folder with the new files
@@ -267,6 +320,11 @@ fn install_target() -> Result<PathBuf, String> {
 /// Unpacks the verified archive and starts the script that swaps the files in once
 /// this process has exited and then starts the new version. The caller quits right after.
 pub fn install(archive: &Path) -> Result<(), String> {
+    install_with(archive, None)
+}
+
+/// Like `install`, optionally marking the new process for the updated notification.
+pub fn install_with(archive: &Path, updated_to: Option<&str>) -> Result<(), String> {
     let new = unpack(archive)?;
     let target = install_target()?;
     let pid = std::process::id();
@@ -274,6 +332,7 @@ pub fn install(archive: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let updated = updated_to.map(|v| format!("set \"DICTATE_UPDATED_TO={v}\"\r\n")).unwrap_or_default();
         // robocopy: /E with subfolders; dictate.ini is never in the zip, so it stays.
         let script = format!(
             "@echo off\r\n\
@@ -282,7 +341,8 @@ pub fn install(archive: &Path) -> Result<(), String> {
              findstr /C:\" {pid} \" \"{pids}\" >nul <nul && (ping -n 2 127.0.0.1 >nul <nul & goto wait)\r\n\
              robocopy \"{new}\" \"{target}\" /E /R:5 /W:1 /NP /NJH >\"{log}\"\r\n\
              echo robocopy exit %errorlevel% >>\"{log}\"\r\n\
-             start \"\" \"{target}\\dictate.exe\"\r\n\
+             set \"DICTATE_UPDATE_RESTART=1\"\r\n\
+             {updated}start \"\" \"{target}\\dictate.exe\"\r\n\
              rd /s /q \"{new}\"\r\n\
              del \"{archive}\" \"{pids}\"\r\n",
             new = new.display(),
@@ -290,6 +350,7 @@ pub fn install(archive: &Path) -> Result<(), String> {
             archive = archive.display(),
             log = dir.join("update.log").display(),
             pids = dir.join("pids.txt").display(),
+            updated = updated,
         );
         let path = dir.join("update.cmd");
         std::fs::write(&path, script).map_err(|e| e.to_string())?;
@@ -309,18 +370,26 @@ pub fn install(archive: &Path) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        let qv = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
+        let env = match updated_to {
+            Some(v) => format!("DICTATE_UPDATE_RESTART=1 DICTATE_UPDATED_TO={} ", qv(v)),
+            None => "DICTATE_UPDATE_RESTART=1 ".to_string(),
+        };
         let swap = if cfg!(target_os = "macos") {
             format!(
-                "rm -rf {old}; mv {t} {old} && ditto {n}/Dictate.app {t} && rm -rf {old} || mv {old} {t}\nopen {t}\n",
+                "rm -rf {old}; mv {t} {old} && ditto {n}/Dictate.app {t} && rm -rf {old} || mv {old} {t}\n{env}{exe} >/dev/null 2>&1 &\n",
                 old = q(&target.with_extension("app.old")),
                 t = q(&target),
                 n = q(&new),
+                env = env,
+                exe = q(&target.join("Contents/MacOS/dictate")),
             )
         } else {
             format!(
-                "cp -Rf {n}/. {t}/\nchmod +x {t}/dictate {t}/download-models.sh\ncd {t} && nohup ./dictate >/dev/null 2>&1 &\n",
+                "cp -Rf {n}/. {t}/\nchmod +x {t}/dictate {t}/download-models.sh\ncd {t} && {env}nohup ./dictate >/dev/null 2>&1 &\n",
                 n = q(&new),
                 t = q(&target),
+                env = env,
             )
         };
         let script = format!(
@@ -387,5 +456,28 @@ mod tests {
         let r = pick(all, "0.1.0").unwrap();
         assert!(r.asset.unwrap().1.ends_with(asset_suffix()));
         assert!(r.sha_url.unwrap().ends_with(".sha256"));
+    }
+
+    #[test]
+    fn update_pure_logic() {
+        let s = asset_suffix();
+        if cfg!(windows) {
+            assert_eq!(s, if cfg!(feature = "cuda") { "-windows-x64-cuda.zip" } else { "-windows-x64.zip" });
+        } else if cfg!(target_os = "macos") {
+            assert!(s == "-macos-arm64.zip" || s == "-macos-x86_64.zip");
+        } else {
+            assert_eq!(s, "-linux-x86_64.tar.gz");
+        }
+        assert!(can_auto_install(false, 0, false, false, None));
+        assert!(can_auto_install(false, 0, false, false, Some(Duration::from_secs(60))));
+        assert!(!can_auto_install(false, 0, false, false, Some(Duration::from_secs(59))));
+        assert!(!can_auto_install(true, 0, false, false, None));
+        assert!(!can_auto_install(false, 1, false, false, None));
+        assert!(!can_auto_install(false, 0, true, false, None));
+        assert!(!can_auto_install(false, 0, false, true, None));
+        assert!(attempt_blocks(Some("0.4.1"), "0.4.0"));
+        assert!(!attempt_blocks(Some("0.4.1"), "0.4.1"));
+        assert!(!attempt_blocks(Some("0.4.0"), "0.4.1"));
+        assert!(!attempt_blocks(None, "0.4.0"));
     }
 }

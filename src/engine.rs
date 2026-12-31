@@ -1,14 +1,11 @@
-//! Recognizer wrapper: whisper.cpp or TinyASR, with model integrity checks, VAD, transcription.
+//! Recognizer wrapper: TinyASR (always) and whisper.cpp (with the `whisper` feature),
+//! with model integrity checks and transcription.
 
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperVadContext,
-    WhisperVadContextParams, WhisperVadParams,
-};
 
 use crate::audio::SAMPLE_RATE;
 use crate::config::{Backend, Config};
@@ -20,23 +17,16 @@ const SR: usize = SAMPLE_RATE as usize;
 const WINDOW: usize = 30 * SR;
 
 enum Recognizer {
-    Whisper {
-        // Held so the context outlives the state.
-        #[allow(dead_code)]
-        ctx: WhisperContext,
-        state: WhisperState,
-    },
-    TinyAsr(Box<tinyasr::Models>),
+    #[cfg(feature = "whisper")]
+    Whisper(Box<crate::whisper::Whisper>),
+    TinyAsr(Box<TinyAsr>),
 }
 
 pub struct Engine {
     recognizer: Recognizer,
-    vad: Option<WhisperVadContext>,
-    language: String,
     prompt: String,
     replace: Vec<Rule>,
     beam_size: i32,
-    threads: i32,
 }
 
 pub struct Transcript {
@@ -59,7 +49,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn check_file(path: &Path, sha: Option<&String>, what: &str) -> Result<String, String> {
+pub(crate) fn check_file(path: &Path, sha: Option<&String>, what: &str) -> Result<String, String> {
     if !path.is_file() {
         return Err(format!("{what} not found: {}\nRun download-models.cmd or fix the path in dictate.ini.", path.display()));
     }
@@ -73,228 +63,205 @@ fn check_file(path: &Path, sha: Option<&String>, what: &str) -> Result<String, S
 }
 
 /// Finds the pack language matching `lang` by the part before `-` or `_`.
-fn match_tinyasr_lang<'a>(langs: &[&'a str], lang: &str) -> Option<&'a str> {
+fn match_tinyasr_lang<'a>(langs: &'a [String], lang: &str) -> Option<&'a str> {
     let want = lang.trim().split(['-', '_']).next().unwrap_or("");
     if want.is_empty() {
         return None;
     }
-    langs.iter().copied().find(|c| c.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case(want)))
+    langs
+        .iter()
+        .map(String::as_str)
+        .find(|c| c.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case(want)))
 }
 
-fn load_tinyasr(cfg: &Config) -> Result<(Recognizer, String), String> {
-    let lang_arg = cfg.language.trim();
-    if cfg.tinyasr_file.is_none() {
-        tinyasr_packs::validate(Backend::TinyAsr, &cfg.language, &cfg.tinyasr_dir).map_err(|p| p.message())?;
-    }
-    if lang_arg.is_empty() || lang_arg.eq_ignore_ascii_case("auto") {
-        return Err(tinyasr_packs::Problem::AutoLanguage.message());
-    }
-    let (model, vad) = if let Some(file) = &cfg.tinyasr_file {
-        // dictate-bench: an explicit pack may be custom and has no entry in the list.
-        let model = check_file(file, None, "TinyASR model")?;
-        let vad_path = file.with_file_name("silero_vad.onnx");
-        let vad = check_file(&vad_path, None, "TinyASR VAD model")?;
-        (model, vad)
-    } else {
-        let cands = tinyasr_packs::candidates(lang_arg);
-        if cands.is_empty() {
-            return Err(tinyasr_packs::Problem::Unsupported { lang: lang_arg.to_string() }.message());
+struct LoadedPack {
+    models: Box<tinyasr::Models>,
+    langs: Vec<String>,
+}
+
+struct TinyAsr {
+    packs: Vec<LoadedPack>,
+    lid: Option<tinyasr::lid::Model>,
+    candidates: Vec<String>,
+    fixed: Option<(usize, String)>,
+    preview_choice: Option<(usize, String)>,
+}
+
+fn load_pack(path: &str, vad: &str, cfg: &Config) -> Result<LoadedPack, String> {
+    let mut models = tinyasr::Models::load_file(path, vad).map_err(|e| format!("loading the TinyASR model: {e}"))?;
+    models.set_threads(usable_threads(cfg.threads) as usize);
+    let langs = models.langs().iter().map(|s| s.to_string()).collect();
+    Ok(LoadedPack { models: Box::new(models), langs })
+}
+
+fn load_lid(path: &Path, vad_path: &Path, threads: i32) -> Result<tinyasr::lid::Model, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let vad = std::fs::read(vad_path).map_err(|e| format!("{}: {e}", vad_path.display()))?;
+    let mut lid = tinyasr::lid::Model::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    lid.set_vad(&vad).map_err(|e| format!("{}: {e}", path.display()))?;
+    lid.set_threads(threads as usize);
+    Ok(lid)
+}
+
+fn auto_candidates(packs: &[LoadedPack], wanted: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for lang in wanted {
+        for p in packs {
+            if let Some(found) = match_tinyasr_lang(&p.langs, lang) {
+                if !v.iter().any(|c| c.eq_ignore_ascii_case(found)) {
+                    v.push(found.to_string());
+                }
+                break;
+            }
         }
+    }
+    v
+}
+
+impl TinyAsr {
+    fn load(cfg: &Config) -> Result<Self, String> {
+        let lang = cfg.language.trim();
+        let auto = lang.is_empty() || lang.eq_ignore_ascii_case("auto");
+        if !auto {
+            tinyasr_packs::validate(Backend::TinyAsr, lang, &cfg.tinyasr_dir).map_err(|p| p.message())?;
+        }
+        if let Some(file) = &cfg.tinyasr_file {
+            let model = check_file(file, None, "TinyASR model")?;
+            let vad_path = file.with_file_name("silero_vad.onnx");
+            let vad = check_file(&vad_path, None, "TinyASR VAD model")?;
+            let pack = load_pack(&model, &vad, cfg)?;
+            if auto {
+                let in_dir = cfg.tinyasr_dir.join("tinylid.bin");
+                let lid_path = if in_dir.is_file() { in_dir } else { file.with_file_name("tinylid.bin") };
+                let lid = load_lid(&lid_path, Path::new(&vad), usable_threads(cfg.threads))?;
+                let kb = crate::i18n::keyboard_codes();
+                let kb_refs: Vec<&str> = kb.iter().map(String::as_str).collect();
+                let wanted = tinyasr_packs::auto_languages(&crate::i18n::system_code(), crate::i18n::get().code(), &kb_refs);
+                let candidates = auto_candidates(std::slice::from_ref(&pack), &wanted);
+                return Ok(Self {
+                    packs: vec![pack],
+                    lid: Some(lid),
+                    candidates,
+                    fixed: None,
+                    preview_choice: None,
+                });
+            }
+            let Some(code) = match_tinyasr_lang(&pack.langs, lang) else {
+                return Err(format!(
+                    "TinyASR: the pack has no language for `language = {lang}`; it has: {}. Set `language` in Settings > Recognition or dictate.ini to one of them.",
+                    pack.langs.join(", ")
+                ));
+            };
+            let code = code.to_string();
+            return Ok(Self { packs: vec![pack], lid: None, candidates: Vec::new(), fixed: Some((0, code)), preview_choice: None });
+        }
+
         let dir = &cfg.tinyasr_dir;
-        let Some(pack) = cands.iter().copied().find(|p| dir.join(p.name).is_file()) else {
-            let path = dir.join(cands[0].name);
-            return Err(tinyasr_packs::Problem::MissingPack { lang: lang_arg.to_string(), path }.message());
-        };
-        let model_sha = pack.sha.to_string();
-        let model = check_file(&dir.join(pack.name), Some(&model_sha), "TinyASR model")?;
         let vad_pack = tinyasr_packs::file("silero_vad.onnx").ok_or_else(|| "tinyasr-packs.txt has no silero_vad.onnx".to_string())?;
         let vad_sha = vad_pack.sha.to_string();
         let vad = check_file(&dir.join(vad_pack.name), Some(&vad_sha), "TinyASR VAD model")?;
-        (model, vad)
-    };
-    let mut models = tinyasr::Models::load_file(&model, &vad).map_err(|e| format!("loading the TinyASR model: {e}"))?;
-    models.set_threads(usable_threads(cfg.threads) as usize);
-    let langs = models.langs();
-    let Some(found) = match_tinyasr_lang(&langs, lang_arg) else {
-        return Err(format!(
-            "TinyASR: the pack has no language for `language = {lang_arg}`; it has: {}. Set `language` in Settings > Recognition or dictate.ini to one of them.",
-            langs.join(", ")
-        ));
-    };
-    let language = found.to_string();
-    drop(langs);
-    Ok((Recognizer::TinyAsr(Box::new(models)), language))
-}
 
-impl Engine {
-    pub fn load(cfg: &Config) -> Result<Self, String> {
-        let (recognizer, vad, language) = match cfg.backend {
-            Backend::Whisper => load_whisper(cfg)?,
-            Backend::TinyAsr => {
-                let (recognizer, language) = load_tinyasr(cfg)?;
-                (recognizer, None, language)
+        if auto {
+            let system = crate::i18n::system_code();
+            let ui = crate::i18n::get().code();
+            let kb = crate::i18n::keyboard_codes();
+            let kb_refs: Vec<&str> = kb.iter().map(String::as_str).collect();
+            let mut packs = Vec::new();
+            for name in tinyasr_packs::needed_for("auto", &system, ui, &kb_refs) {
+                if !name.ends_with(".tzf") || !dir.join(name).is_file() {
+                    continue;
+                }
+                let Some(entry) = tinyasr_packs::file(name) else {
+                    return Err(format!("{name}: not in tinyasr-packs.txt"));
+                };
+                let sha = entry.sha.to_string();
+                let path = check_file(&dir.join(name), Some(&sha), "TinyASR model")?;
+                packs.push(load_pack(&path, &vad, cfg)?);
             }
-        };
-        let mut engine = Self {
-            recognizer,
-            vad,
-            language,
-            prompt: cfg.prompt.clone(),
-            replace: cfg.replace.clone(),
-            beam_size: cfg.beam_size,
-            threads: usable_threads(cfg.threads),
-        };
-        // Warm-up so the first real phrase doesn't pay for CUDA kernel/graph setup.
-        if !engine.is_tinyasr() {
-            let _ = engine.run(&vec![0.0f32; SR]);
-        }
-        Ok(engine)
-    }
-
-    fn is_tinyasr(&self) -> bool {
-        matches!(self.recognizer, Recognizer::TinyAsr(_))
-    }
-
-    pub fn backend_label(&self) -> &'static str {
-        match self.recognizer {
-            Recognizer::Whisper { .. } => "whisper",
-            Recognizer::TinyAsr(_) => "tinyasr",
-        }
-    }
-
-    /// Returns None when there is no speech (silence, noise, a too-short tap).
-    pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Option<Transcript>, String> {
-        let audio_s = pcm.len() as f32 / SAMPLE_RATE as f32;
-        let t0 = Instant::now();
-        let Some(prepared) = self.prepare(pcm)? else {
-            return Ok(None);
-        };
-        let raw = self.run(&prepared)?;
-        let infer_ms = t0.elapsed().as_millis();
-        let text = clean_text(&raw);
-        // is_hallucination is a Whisper problem; TinyASR must keep a real short "you".
-        if text.is_empty() || (!self.is_tinyasr() && is_hallucination(&text)) {
-            return Ok(None);
-        }
-        let text = replace::apply(&text, &self.replace);
-        Ok(Some(Transcript { text, audio_s, infer_ms }))
-    }
-
-    /// Speech-only crop (VAD) + level normalization + short silent margins.
-    pub fn prepare(&mut self, pcm: &[f32]) -> Result<Option<Vec<f32>>, String> {
-        if pcm.len() < SR * 3 / 10 {
-            return Ok(None);
-        }
-        let mut pcm = pcm;
-        if let Some(vad) = self.vad.as_mut() {
-            let mut vp = WhisperVadParams::new();
-            vp.set_threshold(0.5);
-            vp.set_min_speech_duration(150);
-            vp.set_speech_pad(100);
-            let segs = vad.segments_from_samples(vp, pcm).map_err(|e| format!("VAD: {e}"))?;
-            let spans: Vec<(f32, f32)> = segs.map(|s| (s.start, s.end)).collect();
-            let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
-                return Ok(None);
-            };
-            // centiseconds -> samples, with a little extra margin
-            let a = ((first.0 / 100.0 - 0.15).max(0.0) * SAMPLE_RATE as f32) as usize;
-            let b = (((last.1 / 100.0 + 0.25) * SAMPLE_RATE as f32) as usize).min(pcm.len());
-            if b <= a {
-                return Ok(None);
+            if packs.is_empty() {
+                let name = tinyasr_packs::pack_for("en").unwrap_or("en-ru-uk.tzf");
+                return Err(tinyasr_packs::Problem::MissingPack { lang: "en".into(), path: dir.join(name) }.message());
             }
-            pcm = &pcm[a..b];
+            let lid_pack = tinyasr_packs::file("tinylid.bin").ok_or_else(|| "tinyasr-packs.txt has no tinylid.bin".to_string())?;
+            let lid_sha = lid_pack.sha.to_string();
+            let lid_path = check_file(&dir.join(lid_pack.name), Some(&lid_sha), "TinyASR language model")?;
+            let lid = load_lid(Path::new(&lid_path), Path::new(&vad), usable_threads(cfg.threads))?;
+            let wanted = tinyasr_packs::auto_languages(&system, ui, &kb_refs);
+            let candidates = auto_candidates(&packs, &wanted);
+            return Ok(Self { packs, lid: Some(lid), candidates, fixed: None, preview_choice: None });
         }
-        Ok(normalize_and_pad(pcm))
+
+        let cands = tinyasr_packs::candidates(lang);
+        let Some(pack) = cands.iter().copied().find(|p| dir.join(p.name).is_file()) else {
+            let path = cands.first().map_or_else(|| dir.join("en-ru-uk.tzf"), |p| dir.join(p.name));
+            return Err(tinyasr_packs::Problem::MissingPack { lang: lang.to_string(), path }.message());
+        };
+        let model_sha = pack.sha.to_string();
+        let model = check_file(&dir.join(pack.name), Some(&model_sha), "TinyASR model")?;
+        let packed = load_pack(&model, &vad, cfg)?;
+        let Some(code) = match_tinyasr_lang(&packed.langs, lang) else {
+            return Err(format!(
+                "TinyASR: the pack has no language for `language = {lang}`; it has: {}. Set `language` in Settings > Recognition or dictate.ini to one of them.",
+                packed.langs.join(", ")
+            ));
+        };
+        let code = code.to_string();
+        Ok(Self { packs: vec![packed], lid: None, candidates: Vec::new(), fixed: Some((0, code)), preview_choice: None })
     }
 
-    /// Raw pass returning (text, no-speech probability), for the bench tool.
-    pub fn run_debug(&mut self, pcm: &[f32]) -> Result<Vec<(String, f32)>, String> {
-        if self.is_tinyasr() {
-            let text = self.run(pcm)?;
-            return Ok(vec![(text, 0.0)]);
-        }
-        self.run_whisper(pcm, self.beam_size, true)?;
-        let Recognizer::Whisper { state, .. } = &self.recognizer else {
-            return Ok(Vec::new());
-        };
-        Ok(state
-            .as_iter()
-            .map(|s| (s.to_str_lossy().map(|c| c.into_owned()).unwrap_or_default(), s.no_speech_probability()))
-            .collect())
+    fn end_utterance(&mut self) {
+        self.preview_choice = None;
     }
 
-    /// Quick draft of what has been said so far, for the live preview: greedy decoding,
-    /// no temperature fallback. Roughly 100–200 ms on the GPU for a short phrase.
-    pub fn preview(&mut self, pcm: &[f32]) -> Result<Option<String>, String> {
-        let Some(prepared) = self.prepare(pcm)? else {
-            return Ok(None);
-        };
-        let raw = if self.is_tinyasr() {
-            self.run_tinyasr(&prepared, 1, false)?
-        } else {
-            self.run_whisper(&prepared, 1, false)?
-        };
-        let text = clean_text(&raw);
-        if text.is_empty() || (!self.is_tinyasr() && is_hallucination(&text)) {
-            return Ok(None);
-        }
-        Ok(Some(replace::apply(&text, &self.replace)))
-    }
-
-    fn run(&mut self, pcm: &[f32]) -> Result<String, String> {
-        if self.is_tinyasr() {
-            self.run_tinyasr(pcm, self.beam_size.max(1) as usize, true)
-        } else {
-            self.run_whisper(pcm, self.beam_size, true)
-        }
-    }
-
-    fn run_whisper(&mut self, pcm: &[f32], beam_size: i32, fallback: bool) -> Result<String, String> {
-        let strategy = if beam_size > 1 {
-            SamplingStrategy::BeamSearch { beam_size, patience: -1.0 }
-        } else {
-            SamplingStrategy::Greedy { best_of: 1 }
-        };
-        let language = self.language.clone();
-        let prompt = self.prompt.clone();
-        let mut fp = FullParams::new(strategy);
-        fp.set_n_threads(self.threads);
-        fp.set_language(Some(&language));
-        fp.set_translate(false);
-        fp.set_no_context(true);
-        // Timestamps let whisper seek properly across 30 s windows; not needed below that.
-        fp.set_no_timestamps(pcm.len() <= WINDOW);
-        fp.set_print_special(false);
-        fp.set_print_progress(false);
-        fp.set_print_realtime(false);
-        fp.set_print_timestamps(false);
-        fp.set_suppress_blank(true);
-        fp.set_suppress_nst(true);
-        fp.set_temperature(0.0);
-        fp.set_temperature_inc(if fallback { 0.2 } else { 0.0 });
-        if !prompt.is_empty() {
-            fp.set_initial_prompt(&prompt);
-        }
-        let Recognizer::Whisper { state, .. } = &mut self.recognizer else {
-            return Err("Whisper is not loaded".into());
-        };
-        state.full(fp, pcm).map_err(|e| format!("recognition: {e}"))?;
-        let mut out = String::new();
-        for seg in state.as_iter() {
-            if let Ok(s) = seg.to_str_lossy() {
-                out.push_str(&s);
+    fn find_lang(&self, code: &str) -> Option<(usize, String)> {
+        for (i, p) in self.packs.iter().enumerate() {
+            if let Some(found) = match_tinyasr_lang(&p.langs, code) {
+                return Some((i, found.to_string()));
             }
         }
-        Ok(out)
+        None
     }
 
-    fn run_tinyasr(&self, pcm: &[f32], beam: usize, context: bool) -> Result<String, String> {
-        let Recognizer::TinyAsr(models) = &self.recognizer else {
-            return Err("TinyASR is not loaded".into());
+    fn first_lang(&self) -> (usize, String) {
+        for (i, p) in self.packs.iter().enumerate() {
+            if let Some(l) = p.langs.first() {
+                return (i, l.clone());
+            }
+        }
+        (0, String::new())
+    }
+
+    fn detect_lid(&self, pcm: &[f32]) -> Option<(usize, String)> {
+        if let Some(fixed) = &self.fixed {
+            return Some(fixed.clone());
+        }
+        if self.candidates.is_empty() {
+            return None;
+        }
+        if let Some(lid) = &self.lid {
+            let cands: Vec<&str> = self.candidates.iter().map(String::as_str).collect();
+            if let Some((code, _p)) = lid.detect(pcm, &cands) {
+                return self.find_lang(&code);
+            }
+        }
+        None
+    }
+
+    fn detect(&self, pcm: &[f32]) -> (usize, String) {
+        self.detect_lid(pcm).unwrap_or_else(|| self.first_lang())
+    }
+
+    fn run_choice(&self, choice: &(usize, String), pcm: &[f32], beam: usize, context: Option<&str>) -> Result<String, String> {
+        let Some(pack) = self.packs.get(choice.0) else {
+            return Err("TinyASR pack not loaded".into());
         };
-        let mut tr = tinyasr::Transcription::new(models, &self.language, beam).map_err(|e| format!("recognition: {e}"))?;
-        if context && !self.prompt.is_empty() && std::env::var_os("DICTATE_TINYASR_NO_CONTEXT").is_none() {
-            tr.set_context(&[(&self.prompt, 1.0)], 0.0);
+        let mut tr = tinyasr::Transcription::new(pack.models.as_ref(), &choice.1, beam)
+            .map_err(|e| format!("recognition: {e}"))?;
+        if let Some(prompt) = context
+            && !prompt.is_empty()
+            && std::env::var_os("DICTATE_TINYASR_NO_CONTEXT").is_none()
+        {
+            tr.set_context(&[(prompt, 1.0)], 0.0);
         }
         tr.push(pcm);
         tr.finish();
@@ -312,28 +279,154 @@ impl Engine {
         }
         Ok(out)
     }
+
+    fn transcribe(&mut self, pcm: &[f32], beam: usize, context: Option<&str>) -> Result<String, String> {
+        let choice = self.detect(pcm);
+        self.preview_choice = None;
+        self.run_choice(&choice, pcm, beam, context)
+    }
+
+    fn preview(&mut self, pcm: &[f32]) -> Result<String, String> {
+        if self.preview_choice.is_none()
+            && let Some(choice) = self.detect_lid(pcm)
+        {
+            self.preview_choice = Some(choice);
+        }
+        let choice = self.preview_choice.clone().unwrap_or_else(|| self.detect(pcm));
+        self.run_choice(&choice, pcm, 1, None)
+    }
 }
 
-fn load_whisper(cfg: &Config) -> Result<(Recognizer, Option<WhisperVadContext>, String), String> {
-    let model = check_file(&cfg.model, cfg.model_sha256.as_ref(), "model")?;
-    // Route whisper.cpp / ggml logging into the (disabled) Rust logger: no console spam.
-    whisper_rs::install_logging_hooks();
+impl Engine {
+    pub fn load(cfg: &Config) -> Result<Self, String> {
+        #[cfg(feature = "whisper")]
+        let recognizer = match cfg.backend {
+            Backend::Whisper => Recognizer::Whisper(Box::new(crate::whisper::Whisper::load(cfg)?)),
+            Backend::TinyAsr => Recognizer::TinyAsr(Box::new(TinyAsr::load(cfg)?)),
+        };
+        #[cfg(not(feature = "whisper"))]
+        let recognizer = {
+            let _ = cfg.backend;
+            Recognizer::TinyAsr(Box::new(TinyAsr::load(cfg)?))
+        };
+        let engine = Self {
+            recognizer,
+            prompt: cfg.prompt.clone(),
+            replace: cfg.replace.clone(),
+            beam_size: cfg.beam_size,
+        };
+        // Warm-up so the first real Whisper phrase doesn't pay for CUDA kernel/graph setup.
+        #[cfg(feature = "whisper")]
+        let engine = {
+            let mut engine = engine;
+            if matches!(engine.recognizer, Recognizer::Whisper(_)) {
+                let _ = engine.run(&vec![0.0f32; SR]);
+            }
+            engine
+        };
+        Ok(engine)
+    }
 
-    let vad = match &cfg.vad_model {
-        Some(p) => {
-            let path = check_file(p, cfg.vad_model_sha256.as_ref(), "VAD model")?;
-            let mut vp = WhisperVadContextParams::new();
-            vp.set_use_gpu(false); // tiny model; keep the GPU for whisper
-            vp.set_n_threads(usable_threads(cfg.threads));
-            Some(WhisperVadContext::new(&path, vp).map_err(|e| format!("VAD: {e}"))?)
+    pub fn backend_label(&self) -> &'static str {
+        #[cfg(feature = "whisper")]
+        if matches!(self.recognizer, Recognizer::Whisper(_)) {
+            return "whisper";
         }
-        None => None,
-    };
+        "tinyasr"
+    }
 
-    let p = WhisperContextParameters { use_gpu: cfg.use_gpu, flash_attn: cfg.use_gpu, ..Default::default() };
-    let ctx = WhisperContext::new_with_params(&model, p).map_err(|e| format!("loading the model: {e}"))?;
-    let state = ctx.create_state().map_err(|e| format!("whisper state: {e}"))?;
-    Ok((Recognizer::Whisper { ctx, state }, vad, cfg.language.clone()))
+    #[cfg(feature = "whisper")]
+    fn end_utterance(&mut self) {
+        if let Recognizer::TinyAsr(t) = &mut self.recognizer {
+            t.end_utterance();
+        }
+    }
+
+    #[cfg(not(feature = "whisper"))]
+    fn end_utterance(&mut self) {
+        let Recognizer::TinyAsr(t) = &mut self.recognizer;
+        t.end_utterance();
+    }
+
+    /// Returns None when there is no speech (silence, noise, a too-short tap).
+    pub fn transcribe(&mut self, pcm: &[f32]) -> Result<Option<Transcript>, String> {
+        let audio_s = pcm.len() as f32 / SAMPLE_RATE as f32;
+        let t0 = Instant::now();
+        self.end_utterance();
+        let Some(prepared) = self.prepare(pcm)? else {
+            return Ok(None);
+        };
+        let raw = self.run(&prepared)?;
+        let infer_ms = t0.elapsed().as_millis();
+        let text = clean_text(&raw);
+        if text.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(feature = "whisper")]
+        if matches!(self.recognizer, Recognizer::Whisper(_)) && crate::whisper::is_hallucination(&text) {
+            return Ok(None);
+        }
+        let text = replace::apply(&text, &self.replace);
+        Ok(Some(Transcript { text, audio_s, infer_ms }))
+    }
+
+    /// Speech-only crop (Whisper VAD) + level normalization + short silent margins.
+    pub fn prepare(&mut self, pcm: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        if pcm.len() < SR * 3 / 10 {
+            return Ok(None);
+        }
+        match &mut self.recognizer {
+            #[cfg(feature = "whisper")]
+            Recognizer::Whisper(w) => w.prepare(pcm),
+            Recognizer::TinyAsr(_) => Ok(normalize_and_pad(pcm)),
+        }
+    }
+
+    /// Raw pass returning (text, no-speech probability), for the bench tool.
+    pub fn run_debug(&mut self, pcm: &[f32]) -> Result<Vec<(String, f32)>, String> {
+        let prompt = self.prompt.clone();
+        match &mut self.recognizer {
+            #[cfg(feature = "whisper")]
+            Recognizer::Whisper(w) => w.run_debug(pcm, self.beam_size, &prompt),
+            Recognizer::TinyAsr(t) => {
+                let text = t.transcribe(pcm, self.beam_size.max(1) as usize, Some(&prompt))?;
+                Ok(vec![(text, 0.0)])
+            }
+        }
+    }
+
+    /// Quick draft of what has been said so far, for the live preview.
+    pub fn preview(&mut self, pcm: &[f32]) -> Result<Option<String>, String> {
+        let Some(prepared) = self.prepare(pcm)? else {
+            return Ok(None);
+        };
+        let raw = match &mut self.recognizer {
+            #[cfg(feature = "whisper")]
+            Recognizer::Whisper(w) => {
+                let prompt = self.prompt.clone();
+                w.run(&prepared, 1, false, &prompt)?
+            }
+            Recognizer::TinyAsr(t) => t.preview(&prepared)?,
+        };
+        let text = clean_text(&raw);
+        if text.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(feature = "whisper")]
+        if matches!(self.recognizer, Recognizer::Whisper(_)) && crate::whisper::is_hallucination(&text) {
+            return Ok(None);
+        }
+        Ok(Some(replace::apply(&text, &self.replace)))
+    }
+
+    fn run(&mut self, pcm: &[f32]) -> Result<String, String> {
+        let prompt = self.prompt.clone();
+        match &mut self.recognizer {
+            #[cfg(feature = "whisper")]
+            Recognizer::Whisper(w) => w.run(pcm, self.beam_size, true, &prompt),
+            Recognizer::TinyAsr(t) => t.transcribe(pcm, self.beam_size.max(1) as usize, Some(&prompt)),
+        }
+    }
 }
 
 /// Rejects near-silence, normalizes level, adds short silent margins
@@ -362,31 +455,8 @@ pub fn clean_text(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whole-output matches against phrases Whisper invents on silence/noise
-/// (learned from subtitle credits in its training data).
-pub fn is_hallucination(text: &str) -> bool {
-    let n: String = text
-        .to_lowercase()
-        .replace('ё', "е")
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect();
-    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
-    const BAD: &[&str] = &[
-        "продолжение следует",
-        "спасибо за просмотр",
-        "спасибо за внимание",
-        "подписывайтесь на канал",
-        "thank you for watching",
-        "thanks for watching",
-        "please subscribe",
-        "you",
-    ];
-    BAD.contains(&n.as_str()) || ["субтитры", "редактор субтитров", "subtitles by"].iter().any(|p| n.starts_with(p))
-}
-
 /// The configured thread count, but never more than the CPUs this process may use:
-/// ggml's threads spin while they wait, so oversubscribing a small machine or VM makes
+/// thread pools spin while they wait, so oversubscribing a small machine or VM makes
 /// recognition many times slower instead of a little.
 pub fn usable_threads(configured: i32) -> i32 {
     let cpus = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
@@ -396,13 +466,6 @@ pub fn usable_threads(configured: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hallucinations() {
-        assert!(is_hallucination("Продолжение следует..."));
-        assert!(is_hallucination(" Субтитры сделал DimaTorzok"));
-        assert!(!is_hallucination("Продолжение следует завтра утром"));
-    }
 
     #[test]
     fn silence_rejected() {

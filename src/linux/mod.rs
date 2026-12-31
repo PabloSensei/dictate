@@ -24,6 +24,7 @@ enum Msg {
     Copy(String),
     ToggleAutostart,
     UiLang(&'static str),
+    #[cfg(feature = "whisper")]
     Backend(&'static str),
     Microphone(String),
     /// The microphone list was re-read: rebuild the menu.
@@ -241,6 +242,7 @@ fn run(rx: Receiver<Msg>, tray: Option<Handle<DictTray>>, mut bubble: Option<ove
                 app::set_microphone(&name);
                 refresh_tray(&tray);
             }
+            #[cfg(feature = "whisper")]
             Some(Msg::Backend(code)) => {
                 let sh = shared();
                 if let Some(target) = config::Backend::parse(code)
@@ -320,6 +322,12 @@ impl ksni::Tray for DictTray {
 
     fn menu_about_to_show(&mut self) {
         refresh_mics();
+        // ksni has no menu-closed callback; a short guard is the best we can do here.
+        app::set_menu_open(true);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            app::set_menu_open(false);
+        });
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -409,20 +417,23 @@ impl ksni::Tray for DictTray {
             .collect();
         m.push(SubMenu { label: t(T::Microphone).into(), submenu: mic_items, ..Default::default() }.into());
 
-        let backend = sh.cfg.backend;
-        let backend_items: Vec<MenuItem<Self>> = [(config::Backend::Whisper, T::RecognizerWhisper), (config::Backend::TinyAsr, T::RecognizerTinyAsr)]
-            .into_iter()
-            .map(|(b, label)| {
-                CheckmarkItem {
-                    label: t(label).into(),
-                    checked: backend == b,
-                    activate: Box::new(move |_| send(Msg::Backend(b.as_str()))),
-                    ..Default::default()
-                }
-                .into()
-            })
-            .collect();
-        m.push(SubMenu { label: t(T::Recognizer).into(), submenu: backend_items, ..Default::default() }.into());
+        #[cfg(feature = "whisper")]
+        {
+            let backend = sh.cfg.backend;
+            let backend_items: Vec<MenuItem<Self>> = [(config::Backend::Whisper, T::RecognizerWhisper), (config::Backend::TinyAsr, T::RecognizerTinyAsr)]
+                .into_iter()
+                .map(|(b, label)| {
+                    CheckmarkItem {
+                        label: t(label).into(),
+                        checked: backend == b,
+                        activate: Box::new(move |_| send(Msg::Backend(b.as_str()))),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            m.push(SubMenu { label: t(T::Recognizer).into(), submenu: backend_items, ..Default::default() }.into());
+        }
 
         let auto_on = std::env::current_exe().is_ok_and(|e| autostart::is_enabled(&e));
         m.push(

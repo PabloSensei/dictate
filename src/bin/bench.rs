@@ -286,9 +286,16 @@ fn load(model: &str, mut cfg: Config) -> Result<(Engine, f32), String> {
         cfg.backend = Backend::TinyAsr;
         cfg.tinyasr_file = Some(path);
     } else {
-        cfg.backend = Backend::Whisper;
-        cfg.model = path;
-        cfg.model_sha256 = None;
+        #[cfg(not(feature = "whisper"))]
+        {
+            return Err(format!("{}: this build supports TinyASR packs (.tzf) only", path.display()));
+        }
+        #[cfg(feature = "whisper")]
+        {
+            cfg.backend = Backend::Whisper;
+            cfg.model = path;
+            cfg.model_sha256 = None;
+        }
     }
     let t = Instant::now();
     let e = Engine::load(&cfg)?;

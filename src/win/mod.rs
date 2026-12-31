@@ -273,7 +273,9 @@ fn show_menu(hwnd: HWND) {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
+        app::set_menu_open(true);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        app::set_menu_open(false);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }

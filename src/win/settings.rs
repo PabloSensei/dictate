@@ -11,7 +11,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use dictate::config::{self, Backend, Config, Mode, Overlay};
+use dictate::config::{self, Backend, Config, Mode, Overlay, UpdateMode};
 use dictate::history;
 use dictate::i18n::{self, LANGS, Lang, T, t};
 use dictate::paint::{Canvas, mix};
@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, GetCursorPos, GetWindowTextLengthW, GetWindowTextW, HICON, ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDCANCEL, IDNO, IDOK, IMAGE_ICON, IsDialogMessageW, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
-    LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    LoadIconW, LoadImageW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_MENUBARBREAK, MF_SEPARATOR, MF_STRING, MSG,
     MessageBoxW, RegisterClassW, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowTextW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
@@ -79,6 +79,7 @@ const CARD_X: f32 = SIDEBAR_W + 20.0;
 const CARD_W: f32 = 520.0;
 const ROW_PAD: f32 = 16.0;
 const MODE_W: f32 = 214.0;
+const UPD_W: f32 = 288.0;
 const BUBBLE_W: f32 = 252.0;
 const MIC_W: f32 = 252.0;
 const POPUP_W: f32 = 180.0;
@@ -114,6 +115,17 @@ pub enum Page {
 
 const PAGES: [Page; 4] = [Page::General, Page::Recognition, Page::App, Page::History];
 
+#[cfg(feature = "whisper")]
+const RECOGNITION_SECTIONS: &[(T, &[RowKind])] = &[
+    (T::SecSpeech, &[RowKind::Backend, RowKind::SpeechLang, RowKind::Prompt]),
+    (T::SecOutput, &[RowKind::Space, RowKind::Clipboard]),
+];
+#[cfg(not(feature = "whisper"))]
+const RECOGNITION_SECTIONS: &[(T, &[RowKind])] = &[
+    (T::SecSpeech, &[RowKind::SpeechLang, RowKind::Prompt]),
+    (T::SecOutput, &[RowKind::Space, RowKind::Clipboard]),
+];
+
 impl Page {
     pub fn parse(s: &str) -> Option<Page> {
         PAGES.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(s))
@@ -138,10 +150,7 @@ impl Page {
                 (T::SecControls, &[RowKind::Key, RowKind::Mode, RowKind::Mic]),
                 (T::Bubble, &[RowKind::Bubble, RowKind::Live]),
             ],
-            Page::Recognition => &[
-                (T::SecSpeech, &[RowKind::Backend, RowKind::SpeechLang, RowKind::Prompt]),
-                (T::SecOutput, &[RowKind::Space, RowKind::Clipboard]),
-            ],
+            Page::Recognition => RECOGNITION_SECTIONS,
             Page::App => &[
                 (T::SecInterface, &[RowKind::UiLang, RowKind::Autostart, RowKind::Updates]),
                 (T::PageHistory, &[RowKind::HistoryMode]),
@@ -152,6 +161,7 @@ impl Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 enum Hit {
     Page(u8),
     Key,
@@ -166,7 +176,7 @@ enum Hit {
     Autostart,
     HistoryMode,
     Mic,
-    Updates,
+    Updates(u8),
     Copy(usize),
     Clear,
     File,
@@ -175,6 +185,7 @@ enum Hit {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "whisper"), allow(dead_code))]
 enum RowKind {
     Key,
     Mode,
@@ -412,7 +423,7 @@ struct St {
     live: bool,
     space: bool,
     clipboard: bool,
-    check_updates: bool,
+    update_mode: UpdateMode,
     history_mode: history::Mode,
     /// Microphone name, "" = system default.
     mic: String,
@@ -655,7 +666,7 @@ unsafe fn create(cfg: &Config, cfg_path: PathBuf, on_saved: fn(), page: Page) {
             live: cfg.live_preview,
             space: cfg.append_space,
             clipboard: cfg.clipboard,
-            check_updates: cfg.check_updates,
+            update_mode: UpdateMode::from_keys(cfg.check_updates, cfg.auto_update),
             history_mode: cfg.history,
             mic: cfg.microphone.clone(),
             ui_lang: cfg.ui_language.clone(),
@@ -682,12 +693,13 @@ unsafe fn create(cfg: &Config, cfg_path: PathBuf, on_saved: fn(), page: Page) {
             a_live: b(cfg.live_preview),
             a_auto: b(auto_on),
             a_clip: b(cfg.clipboard),
-            a_upd: b(cfg.check_updates),
+            a_upd: UpdateMode::from_keys(cfg.check_updates, cfg.auto_update).index() as f32,
             last_anim: Instant::now(),
             cfg_path,
             on_saved,
         };
         ST.with(|s| *s.borrow_mut() = Some(st));
+        crate::app::set_settings_open(true);
         with(|s| s.show_page_controls());
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -716,8 +728,8 @@ fn overlay_index(o: Overlay) -> usize {
 }
 
 fn speech_options() -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = LANGS.iter().map(|l| (l.code().to_string(), l.native_name().to_string())).collect();
-    v.push(("auto".into(), t(T::SpeechAuto).into()));
+    let mut v = vec![("auto".to_string(), t(T::SpeechAuto).to_string())];
+    v.extend(dictate::tinyasr_packs::languages().into_iter().map(|(code, name)| (code.to_string(), name.to_string())));
     v
 }
 
@@ -1021,7 +1033,8 @@ impl St {
                     RowKind::Bubble => BUBBLE_W,
                     RowKind::SpeechLang | RowKind::UiLang | RowKind::HistoryMode => POPUP_W,
                     RowKind::Mic => MIC_W,
-                    RowKind::Space | RowKind::Live | RowKind::Autostart | RowKind::Clipboard | RowKind::Updates => 42.0,
+                    RowKind::Updates => UPD_W,
+                    RowKind::Space | RowKind::Live | RowKind::Autostart | RowKind::Clipboard => 42.0,
                     RowKind::Prompt => 0.0,
                 };
                 let text_w = CARD_W - 2.0 * ROW_PAD - if ctrl_w > 0.0 { ctrl_w + 14.0 } else { 0.0 };
@@ -1095,12 +1108,17 @@ impl St {
                         popup_button(cv, texts, th, &self.fonts, r, &label, self.tint(th.chip, Hit::Mic));
                         hits.push((Hit::Mic, r));
                     }
-                    RowKind::Space | RowKind::Live | RowKind::Autostart | RowKind::Clipboard | RowKind::Updates => {
+                    RowKind::Updates => {
+                        let labels = [t(T::UpdAuto), t(T::UpdAskMode), t(T::UpdOff)];
+                        segmented(cv, texts, hits, th, &self.fonts, right, cy, UPD_W, &labels, self.a_upd, |i| {
+                            Hit::Updates(i as u8)
+                        }, hover);
+                    }
+                    RowKind::Space | RowKind::Live | RowKind::Autostart | RowKind::Clipboard => {
                         let (hit, v) = match row {
                             RowKind::Space => (Hit::Space, self.a_space),
                             RowKind::Live => (Hit::Live, self.a_live),
                             RowKind::Clipboard => (Hit::Clipboard, self.a_clip),
-                            RowKind::Updates => (Hit::Updates, self.a_upd),
                             _ => (Hit::Autostart, self.a_auto),
                         };
                         let r = Rect { x: right - 42.0, y: cy - 12.5, w: 42.0, h: 25.0 };
@@ -1437,7 +1455,7 @@ impl St {
             (self.a_live, b(self.live)),
             (self.a_auto, b(self.autostart)),
             (self.a_clip, b(self.clipboard)),
-            (self.a_upd, b(self.check_updates)),
+            (self.a_upd, self.update_mode.index() as f32),
         ]
     }
 
@@ -1487,7 +1505,7 @@ impl St {
             Hit::Overlay(i) => self.overlay = [Overlay::Bottom, Overlay::Center, Overlay::Off][i as usize % 3],
             Hit::Space => self.space = !self.space,
             Hit::Clipboard => self.clipboard = !self.clipboard,
-            Hit::Updates => self.check_updates = !self.check_updates,
+            Hit::Updates(i) => self.update_mode = UpdateMode::from_index(i as usize),
             Hit::Live => self.live = !self.live,
             Hit::Autostart => self.autostart = !self.autostart,
             Hit::Copy(i) => {
@@ -1553,7 +1571,9 @@ fn popup_menu(hwnd: HWND, scale: f32, r: Rect, options: &[(String, String)], cur
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             let w = wide(&label.replace('&', "&&")); // device names may contain '&'
-            let flags = MF_STRING | if code == current { MF_CHECKED } else { 0 };
+            let flags = MF_STRING
+                | if code == current { MF_CHECKED } else { 0 }
+                | if i > 0 && i % 25 == 0 { MF_MENUBARBREAK } else { 0 };
             AppendMenuW(menu, flags, i + 1, w.as_ptr());
             if system && i == 0 {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1612,24 +1632,32 @@ impl St {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             autostart::set(self.autostart, &exe)?;
         }
-        config::save(
-            &self.cfg_path,
-            &[
-                ("hotkey", config::key_name(self.vk)),
-                ("mode", self.mode.as_str().to_string()),
-                ("backend", self.backend.as_str().to_string()),
-                ("language", self.speech.clone()),
-                ("overlay", self.overlay.as_str().to_string()),
-                ("live_preview", self.live.to_string()),
-                ("append_space", self.space.to_string()),
-                ("clipboard", self.clipboard.to_string()),
-                ("check_updates", self.check_updates.to_string()),
-                ("history", self.history_mode.as_str().to_string()),
-                ("microphone", self.mic.clone()),
-                ("ui_language", self.ui_lang.clone()),
-                ("prompt", prompt),
-            ],
-        )
+        let (check_updates, auto_update) = self.update_mode.keys();
+        let base: [(&str, String); 13] = [
+            ("hotkey", config::key_name(self.vk)),
+            ("mode", self.mode.as_str().to_string()),
+            ("language", self.speech.clone()),
+            ("overlay", self.overlay.as_str().to_string()),
+            ("live_preview", self.live.to_string()),
+            ("append_space", self.space.to_string()),
+            ("clipboard", self.clipboard.to_string()),
+            ("check_updates", check_updates.to_string()),
+            ("auto_update", auto_update.to_string()),
+            ("history", self.history_mode.as_str().to_string()),
+            ("microphone", self.mic.clone()),
+            ("ui_language", self.ui_lang.clone()),
+            ("prompt", prompt),
+        ];
+        #[cfg(feature = "whisper")]
+        {
+            let mut updates = base.to_vec();
+            updates.push(("backend", self.backend.as_str().to_string()));
+            config::save(&self.cfg_path, &updates)
+        }
+        #[cfg(not(feature = "whisper"))]
+        {
+            config::save(&self.cfg_path, &base)
+        }
     }
 }
 
@@ -1878,6 +1906,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_DESTROY => {
             HOTKEY_PAUSED.store(false, Ordering::Release);
+            crate::app::set_settings_open(false);
             if let Some(st) = ST.with(|s| s.borrow_mut().take()) {
                 unsafe {
                     for f in [st.fonts.body, st.fonts.bold, st.fonts.sub, st.fonts.section, st.fonts.title] {
