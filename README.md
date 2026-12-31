@@ -1,12 +1,17 @@
 <div align="center">
 
-<img src="docs/logo.svg" width="96" alt="dictate logo">
+<img src="docs/logo.svg" width="96" alt="Dictate logo">
 
-# dictate
+# Dictate
 
-**Private, offline push-to-talk dictation for Windows, with macOS and Linux in beta.**<br>
+**Tiny. Fast. Entirely on your computer.**<br>
 Hold a key, speak, let go: the text is typed into whatever app you're in.<br>
-TinyASR runs on your own computer. Your voice never leaves it.
+A 2 MB program, a 40 MB download with the speech model, and your words on screen in about a tenth of a second.<br>
+No cloud, no account, no GPU. For Windows, with macOS and Linux in beta.
+
+| 🪶 **2 MB** | ⚡ **0.1 s** | 🔒 **100% local** | 🌍 **75** |
+|:---:|:---:|:---:|:---:|
+| the whole program | to recognize a 5 s phrase | your voice stays with you | languages |
 
 <a href="https://github.com/PabloSensei/dictate/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/PabloSensei/dictate?label=release&color=FF453A"></a>
 <a href="https://github.com/PabloSensei/dictate/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/PabloSensei/dictate/total?color=FF453A"></a>
@@ -33,22 +38,30 @@ TinyASR runs on your own computer. Your voice never leaves it.
 
 </div>
 
-## Why dictate?
+## Why Dictate?
 
-Cloud dictation sends your voice to someone else's server. Most local apps are large
-Electron bundles you have to take on trust. **dictate** is a small native app (one exe,
-written in Rust) that you can read and build yourself:
+Good dictation usually means a choice: send your voice to someone else's server, or
+download gigabytes and keep a graphics card busy. Dictate does neither.
 
-- **Your voice never leaves the computer.** The program has no networking code of its own:
-  update checks, updates and extra language packs go through the system's `curl`.
-- **It works out of the box.** TinyASR and its models come in the download: about 40 MB in
-  all, with nothing else to fetch to start dictating.
-- **It runs on any CPU.** Any x64 CPU with AVX2, or any Mac (Apple Silicon or Intel). No
-  GPU is needed. A five-second phrase takes about **0.09 s** on four CPU threads.
-- **It works everywhere you type.** Text is entered as keyboard input into any window:
-  editors, browsers, chat apps, terminals. The clipboard is used only if you turn it on.
-- **It stays out of the way.** It lives in the tray. A small animated bubble shows that it
-  is listening, and optionally the words as you say them.
+- 🪶 **It is really small.** The program is a single 2 MB file written in Rust: no Electron,
+  no Python, no installer. With the speech model the whole download is about 40 MB,
+  and it works the moment you unpack it. While it waits in the tray it takes roughly
+  100 MB of memory.
+- ⚡ **It is really fast.** A five-second phrase is recognized in about **0.1 s** on four
+  threads of a desktop CPU, around 50 times faster than you can say it. Even a single
+  thread needs only 0.13 s. The text is there when you let go of the key, and it appears
+  under the bubble while you are still speaking.
+- 🔒 **It is really local.** Recording, recognition and typing all happen on your computer.
+  There is no account, no telemetry and no server to send your voice to. Pull the network
+  cable out and it keeps working. The only things it ever downloads are updates and extra
+  language packs, and updates can be turned off.
+- ⌨️ **It works everywhere you type.** Text goes in as keyboard input: editors, browsers,
+  chats, terminals. The clipboard is left alone unless you ask for it.
+- 👻 **It stays out of the way.** A tray icon and a small animated bubble while it listens.
+  That's all.
+
+It is open source under the MIT license, so you don't have to take any of this on trust:
+[read it](src) and [build it yourself](#building-from-source).
 
 ## Features
 
@@ -69,7 +82,7 @@ written in Rust) that you can read and build yourself:
 - ⚙️ **Native settings window.** Inspired by macOS, with a sidebar, light and dark themes,
   and live switching between English, Русский, Polski, and Українська.
 - 🎤 **Pick the microphone.** Use the system default or a specific one; if it's unplugged,
-  dictate falls back to the default.
+  Dictate falls back to the default.
 - 🔄 **Automatic updates.** A new version downloads quietly in the background and installs
   when you are not dictating. You can also set it to ask first or turn updates off.
 - 🚀 **Start with Windows.** One switch, per user, no admin rights needed.
@@ -148,7 +161,7 @@ up after `min_hold_ms`, so ordinary shortcuts like Ctrl + C don't make it flash.
 
 ### Updates
 
-By default dictate checks for a new version at startup (after 8 s) and once a day. If
+By default Dictate checks for a new version at startup (after 8 s) and once a day. If
 there is one, it downloads and verifies it in the background and installs it when you are
 idle: not recording or recognizing, no settings window or menu open, and at least 60
 seconds after your last dictation. After the restart it shows a short notification with
@@ -163,8 +176,8 @@ In **Settings → Application → Updates** you can pick:
 
 The same is in `dictate.ini` as `check_updates` and `auto_update`. On macOS builds are
 signed ad hoc, so each update asks for Accessibility and Input Monitoring again;
-automatic installation is disabled there and dictate always asks first. If an automatic
-update was attempted but the version did not change after restarting, dictate asks
+automatic installation is disabled there and Dictate always asks first. If an automatic
+update was attempted but the version did not change after restarting, Dictate asks
 instead of retrying in a loop.
 
 ## Configuration
@@ -233,7 +246,7 @@ replace = graph ana => Grafana
 
 ## Privacy and security
 
-dictate was written for people who would rather not trust a dictation app blindly.
+Dictate was written for people who would rather not trust a dictation app blindly.
 
 - **Your voice never leaves the computer.** Audio is recorded, recognized and discarded
   locally. The app has no networking code of its own.
@@ -248,7 +261,7 @@ dictate was written for people who would rather not trust a dictation app blindl
 - **The microphone is open only while you dictate**, so the Windows microphone indicator is
   lit only then.
 - **No keyboard hook.** One key is polled with `GetAsyncKeyState`. Text is typed with
-  `SendInput` (Unicode). The clipboard is never read; dictate writes to it only when you
+  `SendInput` (Unicode). The clipboard is never read; Dictate writes to it only when you
   turn on **Copy to clipboard** or press **Copy** in the history, and marks those copies so
   Windows doesn't sync them to the cloud clipboard.
 - **Dictated text stays in memory.** The history lives in RAM and is gone when the app
@@ -263,7 +276,7 @@ dictate was written for people who would rather not trust a dictation app blindl
 
 > [!NOTE]
 > Windows doesn't let a normal app type into windows that run as administrator (UIPI).
-> Dictation into elevated apps needs dictate to run elevated too.
+> Dictation into elevated apps needs Dictate to run elevated too.
 
 ## Accuracy and speed
 
@@ -397,7 +410,7 @@ That app probably runs as administrator; see the note under
 <br>
 
 Something failed at startup, most often a missing or damaged model. Hover over the icon
-or open **Log** from the tray menu. If a language pack failed to download (offline), dictate
+or open **Log** from the tray menu. If a language pack failed to download (offline), Dictate
 retries automatically every 60 seconds; you can also check `tinyasr_dir` in `dictate.ini`.
 </details>
 
@@ -433,7 +446,7 @@ false` (or `check_updates = false`) in `dictate.ini` and restart.
 
 <br>
 
-dictate sends a harmless masking key to prevent that. If an app still reacts, pick another
+Dictate sends a harmless masking key to prevent that. If an app still reacts, pick another
 key, such as Right Ctrl, a function key, or a mouse side button.
 </details>
 
