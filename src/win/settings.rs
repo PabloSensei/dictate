@@ -11,11 +11,12 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use dictate::config::{self, Config, Mode, Overlay};
+use dictate::config::{self, Backend, Config, Mode, Overlay};
 use dictate::history;
 use dictate::i18n::{self, LANGS, Lang, T, t};
 use dictate::paint::{Canvas, mix};
 use dictate::surface::{Dib, make_dib};
+use dictate::tinyasr_packs;
 use dictate::{autostart, clipboard, wide};
 
 use windows_sys::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
@@ -138,7 +139,7 @@ impl Page {
                 (T::Bubble, &[RowKind::Bubble, RowKind::Live]),
             ],
             Page::Recognition => &[
-                (T::SecSpeech, &[RowKind::SpeechLang, RowKind::Prompt]),
+                (T::SecSpeech, &[RowKind::Backend, RowKind::SpeechLang, RowKind::Prompt]),
                 (T::SecOutput, &[RowKind::Space, RowKind::Clipboard]),
             ],
             Page::App => &[
@@ -155,6 +156,7 @@ enum Hit {
     Page(u8),
     Key,
     Mode(u8),
+    Backend(u8),
     SpeechLang,
     Space,
     Clipboard,
@@ -176,6 +178,7 @@ enum Hit {
 enum RowKind {
     Key,
     Mode,
+    Backend,
     SpeechLang,
     Prompt,
     Space,
@@ -191,7 +194,7 @@ enum RowKind {
 
 fn row_h(k: RowKind) -> f32 {
     match k {
-        RowKind::Key | RowKind::Mode | RowKind::Live | RowKind::Clipboard | RowKind::HistoryMode | RowKind::Mic | RowKind::Updates => 60.0,
+        RowKind::Key | RowKind::Mode | RowKind::Backend | RowKind::Live | RowKind::Clipboard | RowKind::HistoryMode | RowKind::Mic | RowKind::Updates => 60.0,
         RowKind::Prompt => 118.0,
         _ => 48.0,
     }
@@ -402,7 +405,9 @@ struct St {
     // values
     vk: i32,
     mode: Mode,
+    backend: Backend,
     speech: String,
+    tinyasr_dir: PathBuf,
     overlay: Overlay,
     live: bool,
     space: bool,
@@ -434,6 +439,7 @@ struct St {
     capture_bad: bool,
     // animation: current values chasing targets
     a_mode: f32,
+    a_backend: f32,
     a_overlay: f32,
     a_space: f32,
     a_live: f32,
@@ -642,7 +648,9 @@ unsafe fn create(cfg: &Config, cfg_path: PathBuf, on_saved: fn(), page: Page) {
             page,
             vk: cfg.hotkey,
             mode: cfg.mode,
+            backend: cfg.backend,
             speech: cfg.language.clone(),
+            tinyasr_dir: cfg.tinyasr_dir.clone(),
             overlay: cfg.overlay,
             live: cfg.live_preview,
             space: cfg.append_space,
@@ -668,6 +676,7 @@ unsafe fn create(cfg: &Config, cfg_path: PathBuf, on_saved: fn(), page: Page) {
             capture: Capture::Off,
             capture_bad: false,
             a_mode: b(cfg.mode == Mode::Toggle),
+            a_backend: b(cfg.backend == Backend::TinyAsr),
             a_overlay: overlay_index(cfg.overlay) as f32,
             a_space: b(cfg.append_space),
             a_live: b(cfg.live_preview),
@@ -975,6 +984,13 @@ impl St {
                         t(T::Mode),
                         Some(t(if self.mode == Mode::Toggle { T::ModeToggleSub } else { T::ModeHoldSub }).to_string()),
                     ),
+                    RowKind::Backend => (
+                        t(T::Recognizer),
+                        Some(
+                            t(if self.backend == Backend::TinyAsr { T::RecognizerTinyAsrSub } else { T::RecognizerWhisperSub })
+                                .to_string(),
+                        ),
+                    ),
                     RowKind::SpeechLang => (t(T::SpeechLang), None),
                     RowKind::Prompt => (t(T::Prompt), Some(t(T::PromptSub).to_string())),
                     RowKind::Space => (t(T::Space), None),
@@ -1001,7 +1017,7 @@ impl St {
                 // width of the control on the right, so the texts never run under it
                 let ctrl_w = match row {
                     RowKind::Key => key_w,
-                    RowKind::Mode => MODE_W,
+                    RowKind::Mode | RowKind::Backend => MODE_W,
                     RowKind::Bubble => BUBBLE_W,
                     RowKind::SpeechLang | RowKind::UiLang | RowKind::HistoryMode => POPUP_W,
                     RowKind::Mic => MIC_W,
@@ -1049,6 +1065,12 @@ impl St {
                     RowKind::Mode => {
                         let labels = [t(T::ModeHold), t(T::ModeToggle)];
                         segmented(cv, texts, hits, th, &self.fonts, right, cy, MODE_W, &labels, self.a_mode, |i| Hit::Mode(i as u8), hover);
+                    }
+                    RowKind::Backend => {
+                        let labels = [t(T::RecognizerWhisper), t(T::RecognizerTinyAsr)];
+                        segmented(cv, texts, hits, th, &self.fonts, right, cy, MODE_W, &labels, self.a_backend, |i| {
+                            Hit::Backend(i as u8)
+                        }, hover);
                     }
                     RowKind::Bubble => {
                         let labels = [t(T::BubbleBottom), t(T::BubbleCenter), t(T::BubbleOff)];
@@ -1405,10 +1427,11 @@ impl St {
         self.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
     }
 
-    fn targets(&self) -> [(f32, f32); 7] {
+    fn targets(&self) -> [(f32, f32); 8] {
         let b = |v: bool| if v { 1.0 } else { 0.0 };
         [
             (self.a_mode, b(self.mode == Mode::Toggle)),
+            (self.a_backend, b(self.backend == Backend::TinyAsr)),
             (self.a_overlay, overlay_index(self.overlay) as f32),
             (self.a_space, b(self.space)),
             (self.a_live, b(self.live)),
@@ -1428,7 +1451,7 @@ impl St {
         self.last_anim = Instant::now();
         let k = (dt * 16.0).min(1.0);
         let tg = self.targets();
-        let mut cur = [self.a_mode, self.a_overlay, self.a_space, self.a_live, self.a_auto, self.a_clip, self.a_upd];
+        let mut cur = [self.a_mode, self.a_backend, self.a_overlay, self.a_space, self.a_live, self.a_auto, self.a_clip, self.a_upd];
         let mut done = true;
         for (c, (_, target)) in cur.iter_mut().zip(tg) {
             *c += (target - *c) * k;
@@ -1438,7 +1461,7 @@ impl St {
                 done = false;
             }
         }
-        [self.a_mode, self.a_overlay, self.a_space, self.a_live, self.a_auto, self.a_clip, self.a_upd] = cur;
+        [self.a_mode, self.a_backend, self.a_overlay, self.a_space, self.a_live, self.a_auto, self.a_clip, self.a_upd] = cur;
         if done {
             unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
         }
@@ -1460,6 +1483,7 @@ impl St {
                 }
             }
             Hit::Mode(i) => self.mode = if i == 1 { Mode::Toggle } else { Mode::Hold },
+            Hit::Backend(i) => self.backend = if i == 1 { Backend::TinyAsr } else { Backend::Whisper },
             Hit::Overlay(i) => self.overlay = [Overlay::Bottom, Overlay::Center, Overlay::Off][i as usize % 3],
             Hit::Space => self.space = !self.space,
             Hit::Clipboard => self.clipboard = !self.clipboard,
@@ -1582,6 +1606,7 @@ impl St {
 
     fn save(&self) -> Result<(), String> {
         let prompt = edit_text(self.edit).split_whitespace().collect::<Vec<_>>().join(" ");
+        tinyasr_packs::validate(self.backend, &self.speech, &self.tinyasr_dir).map_err(|p| p.message())?;
         // Only if switched here, so a change made from the tray meanwhile isn't undone.
         if self.autostart != self.autostart_before {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1592,6 +1617,7 @@ impl St {
             &[
                 ("hotkey", config::key_name(self.vk)),
                 ("mode", self.mode.as_str().to_string()),
+                ("backend", self.backend.as_str().to_string()),
                 ("language", self.speech.clone()),
                 ("overlay", self.overlay.as_str().to_string()),
                 ("live_preview", self.live.to_string()),

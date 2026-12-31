@@ -25,10 +25,11 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/dictate "$app/Contents/MacOS/dictate"
 sed "s/@VERSION@/$version/g" assets/Info.plist >"$app/Contents/Info.plist"
-cp download-models.sh "$app/Contents/Resources/"
+cp download-models.sh tinyasr-packs.txt "$app/Contents/Resources/"
 chmod +x "$app/Contents/Resources/download-models.sh"
 cp dist/README-macos.txt "$app/Contents/Resources/README.txt"
 cp dist/THIRD-PARTY-NOTICES.txt LICENSE "$app/Contents/Resources/"
+cp vendor/tinyasr/LICENSE "$app/Contents/Resources/LICENSE-APACHE-2.0.txt"
 
 # icon: every size iconutil wants, from the 256 px PNG
 iconset=$(mktemp -d)/dictate.iconset

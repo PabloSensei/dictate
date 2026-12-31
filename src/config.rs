@@ -19,6 +19,15 @@ model_sha256 = 1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69
 vad_model = models\ggml-silero-v6.2.0.bin
 vad_model_sha256 = 2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987
 
+# Recognizer: whisper or tinyasr. tinyasr is fast on any CPU, needs a fixed
+# speech language (not auto), and uses the folder below.
+backend = whisper
+
+# Folder with the TinyASR packs (.tzf) and silero_vad.onnx.
+# Download a pack with download-models.cmd or .ps1 -TinyAsr <language>,
+# or download-models.sh --tinyasr <language> on macOS and Linux.
+tinyasr_dir = models\tinyasr
+
 # Spoken language: a code such as en, ru, de, pl, uk... or auto. Setting it is more
 # reliable than auto, which can misdetect short phrases.
 language = auto
@@ -151,12 +160,44 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    #[default]
+    Whisper,
+    TinyAsr,
+}
+
+impl Backend {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.to_ascii_lowercase().as_str() {
+            "whisper" => Some(Self::Whisper),
+            "tinyasr" => Some(Self::TinyAsr),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Whisper => "whisper",
+            Self::TinyAsr => "tinyasr",
+        }
+    }
+}
+
+#[cfg(windows)]
+const TINYASR_DIR_DEFAULT: &str = "models\\tinyasr";
+#[cfg(not(windows))]
+const TINYASR_DIR_DEFAULT: &str = "models/tinyasr";
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub model: PathBuf,
     pub model_sha256: Option<String>,
     pub vad_model: Option<PathBuf>,
     pub vad_model_sha256: Option<String>,
+    pub backend: Backend,
+    pub tinyasr_dir: PathBuf,
+    /// Explicit pack path for dictate-bench; no ini key sets it.
+    pub tinyasr_file: Option<PathBuf>,
     pub language: String,
     pub prompt: String,
     pub replace: Vec<Rule>,
@@ -200,6 +241,10 @@ impl Config {
         if let Some(v) = self.vad_model.as_mut() {
             abs(v);
         }
+        abs(&mut self.tinyasr_dir);
+        if let Some(v) = self.tinyasr_file.as_mut() {
+            abs(v);
+        }
     }
 }
 
@@ -237,6 +282,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
         model_sha256: None,
         vad_model: None,
         vad_model_sha256: None,
+        backend: Backend::Whisper,
+        tinyasr_dir: PathBuf::from(TINYASR_DIR_DEFAULT),
+        tinyasr_file: None,
         language: "auto".into(),
         prompt: String::new(),
         replace: Vec::new(),
@@ -272,6 +320,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "model_sha256" => c.model_sha256 = (!v.is_empty()).then(|| v.to_ascii_lowercase()),
             "vad_model" => c.vad_model = (!v.is_empty()).then(|| PathBuf::from(v)),
             "vad_model_sha256" => c.vad_model_sha256 = (!v.is_empty()).then(|| v.to_ascii_lowercase()),
+            "backend" => c.backend = Backend::parse(v).ok_or_else(|| bad(k))?,
+            "tinyasr_dir" => c.tinyasr_dir = PathBuf::from(v),
             "language" => c.language = v.to_string(),
             "microphone" => c.microphone = v.to_string(),
             "check_updates" => c.check_updates = parse_bool(v).ok_or_else(|| bad(k))?,
@@ -441,6 +491,7 @@ mod tests {
         r.resolve_paths(base);
         assert!(r.model.starts_with(base.join("models")) && r.model.extension().is_some_and(|e| e == "bin"));
         assert!(r.vad_model.is_some_and(|v| v.is_absolute()));
+        assert!(r.tinyasr_dir.starts_with(base.join("models")) && r.tinyasr_dir.ends_with("tinyasr"));
     }
 
     #[test]
@@ -484,6 +535,36 @@ mod tests {
         assert_eq!(parse(&std::fs::read_to_string(&p).unwrap()).unwrap().replace.len(), 1);
         assert!(save(&p, &[("hotkey", "nonsense".into())]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backend_parsing_and_defaults() {
+        assert_eq!(Backend::parse("Whisper"), Some(Backend::Whisper));
+        assert_eq!(Backend::parse("TINYASR"), Some(Backend::TinyAsr));
+        assert_eq!(Backend::parse("auto"), None);
+        assert_eq!(Backend::parse("nope"), None);
+        assert_eq!(Backend::Whisper.as_str(), "whisper");
+        assert_eq!(Backend::TinyAsr.as_str(), "tinyasr");
+        let c = Config::default();
+        assert_eq!(c.backend, Backend::Whisper);
+        assert_eq!(c.tinyasr_dir, PathBuf::from(TINYASR_DIR_DEFAULT));
+        assert!(c.tinyasr_file.is_none());
+        assert!(parse("backend = bogus\n").is_err());
+    }
+
+    #[test]
+    fn tinyasr_dir_parses_and_resolves() {
+        let c = parse("backend = TinyASR\ntinyasr_dir = packs/tinyasr\n").unwrap();
+        assert_eq!(c.backend, Backend::TinyAsr);
+        let mut r = c.clone();
+        let base = Path::new(if cfg!(windows) { r"C:\apps\dictate" } else { "/home/u/.local/share/dictate" });
+        r.resolve_paths(base);
+        assert!(r.tinyasr_dir.starts_with(base.join("packs")) && r.tinyasr_dir.ends_with("tinyasr"));
+        // Old ini files without the new keys keep Whisper and the default folder.
+        let old = parse("model = models/ggml-small.bin\nlanguage = ru\n").unwrap();
+        assert_eq!(old.backend, Backend::Whisper);
+        assert_eq!(old.tinyasr_dir, PathBuf::from(TINYASR_DIR_DEFAULT));
+        assert!(parse("tinyasr_file = x.tzf\n").is_err());
     }
 
     #[test]

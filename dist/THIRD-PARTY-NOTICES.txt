@@ -8,6 +8,10 @@ whisper-rs (Rust bindings, statically linked)
   https://codeberg.org/tazz4843/whisper-rs
   Unlicense
 
+tinyasr (Rust library, statically linked) and TinyASR models
+  https://github.com/dkaraush/tinyasr
+  Apache License 2.0, Copyright its authors (see LICENSE-APACHE-2.0.txt)
+
 Rust crates (statically linked): windows-sys and sha2 on all platforms; cpal, arboard
 and fontdue on macOS and Linux; objc2 and its AppKit bindings on macOS; x11rb, ksni and
 zbus on Linux; and their dependencies
@@ -26,3 +30,4 @@ Microsoft Visual C++ Runtime (vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll
 Models (downloaded separately by download-models.cmd or download-models.sh, not included)
   Whisper large-v3-turbo and small by OpenAI, MIT License, https://github.com/openai/whisper
   Silero VAD, MIT License, https://github.com/snakers4/silero-vad
+  TinyASR models by their authors, Apache License 2.0, https://github.com/dkaraush/tinyasr

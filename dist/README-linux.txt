@@ -25,14 +25,23 @@ GETTING STARTED
    ./dictate --quit stops it, even without a tray icon.
    Tray menu > Start at login adds it to ~/.config/autostart.
 
+RECOGNIZERS
+
+Whisper is the default. For TinyASR (fast on any CPU, needs a fixed language,
+not auto) download a pack with:
+    ./download-models.sh --tinyasr ru
+Then pick TinyASR in tray menu > Recognizer, or set backend = tinyasr in
+dictate.ini. Switching restarts the app.
+
 SETTINGS
 
 ~/.local/share/dictate/dictate.ini, a plain text file with comments. After editing,
-use tray menu > Restart. Tray menu > Microphone picks the microphone. Useful keys:
-hotkey (RCtrl, RAlt, RShift, F9...), mode (hold or toggle), language (en, ru,
-auto...), prompt (names and terms you say often), clipboard, history, overlay
-(bottom, center, off), live_preview, check_updates, threads (set it to your
-number of physical cores).
+use tray menu > Restart. Tray menu > Microphone picks the microphone and tray
+menu > Recognizer picks Whisper or TinyASR. Useful keys: hotkey (RCtrl, RAlt,
+RShift, F9...), mode (hold or toggle), language (en, ru, auto...), prompt (names
+and terms you say often), clipboard, history, overlay (bottom, center, off),
+live_preview, check_updates, threads (set it to your number of physical cores),
+backend, tinyasr_dir.
 
 Speed: the "small" model on the CPU takes about 2-5 s per phrase on a recent
 8-core CPU. "./download-models.sh '' turbo" gets large-v3-turbo: more accurate,

@@ -466,6 +466,7 @@ dependencies = [
  "objc2-quartz-core",
  "serde_json",
  "sha2",
+ "tinyasr",
  "whisper-rs",
  "windows-sys",
  "x11rb 0.14.0",
@@ -1671,6 +1672,10 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "toml"

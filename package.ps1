@@ -52,7 +52,8 @@ foreach ($v in $variants) {
             Where-Object { Test-Path (Join-Path $_ $import) } | Select-Object -First 1
         foreach ($dll in $import, ($import -replace "cublas64", "cublasLt64")) { Copy-Item (Join-Path $bin $dll) $stage }
     }
-    foreach ($f in "download-models.ps1", "download-models.cmd", "LICENSE") { Copy-Item (Join-Path $root $f) $stage }
+    foreach ($f in "download-models.ps1", "download-models.cmd", "tinyasr-packs.txt", "LICENSE") { Copy-Item (Join-Path $root $f) $stage }
+    Copy-Item (Join-Path $root "vendor\tinyasr\LICENSE") (Join-Path $stage "LICENSE-APACHE-2.0.txt")
     Copy-Item (Join-Path $root "dist\README.txt") $stage
     Copy-Item (Join-Path $root "dist\THIRD-PARTY-NOTICES.txt") $stage
 

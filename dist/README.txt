@@ -20,6 +20,14 @@ microphone, speech language, vocabulary hint, bubble, copy to clipboard, history
 interface language, start with Windows, update check. Tray menu > History...
 shows what you dictated.
 
+RECOGNIZERS
+
+Whisper is the default. TinyASR is faster on a CPU and uses one small pack per
+language. Open a terminal in this folder and run "download-models.cmd -TinyAsr ru"
+(use your language; a .ps1 may be blocked by the execution policy), then pick
+TinyASR under Settings > Recognition > Recognizer. TinyASR needs a fixed speech
+language (not auto). Switching saves and restarts the app.
+
 UPDATES
 
 At startup dictate asks GitHub whether a newer version is out. If so, a balloon
@@ -53,5 +61,6 @@ FILES
   dictate.exe              the app (tray)
   dictate-bench.exe        compare models on your own voice (see the GitHub README)
   download-models.cmd/.ps1 model downloader
+  tinyasr-packs.txt        TinyASR pack names and checksums
   *.dll                    cuBLAS (cuda zip) and the Microsoft C++ runtime
-  LICENSE, THIRD-PARTY-NOTICES.txt
+  LICENSE, LICENSE-APACHE-2.0.txt, THIRD-PARTY-NOTICES.txt

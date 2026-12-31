@@ -19,6 +19,7 @@ pub mod clipboard;
 #[path = "clipboard_unix.rs"]
 pub mod clipboard;
 pub mod config;
+pub mod download;
 pub mod engine;
 pub mod history;
 pub mod i18n;
@@ -31,6 +32,7 @@ pub mod paint;
 pub mod replace;
 #[cfg(windows)]
 pub mod surface;
+pub mod tinyasr_packs;
 pub mod trigger;
 pub mod update;
 pub mod wav;

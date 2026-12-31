@@ -103,20 +103,15 @@ pub fn open_path(p: &Path) {
 }
 
 /// Explains what to do when the model file is not there yet.
-pub fn missing_model_hint(model: &Path) -> Option<String> {
+pub fn missing_model_hint(cfg: &config::Config) -> Option<String> {
+    if cfg.backend == config::Backend::TinyAsr {
+        return None;
+    }
+    let model = &cfg.model;
     if model.exists() {
         return None;
     }
-    let script = if cfg!(target_os = "macos") {
-        "\"/Applications/Dictate.app/Contents/Resources/download-models.sh\"".to_string()
-    } else {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("download-models.sh")))
-            .filter(|p| p.exists())
-            .map(|p| format!("\"{}\"", p.display()))
-            .unwrap_or_else(|| "./download-models.sh".into())
-    };
+    let script = dictate::download::script_path();
     Some(format!(
         "Speech model not found: {}\nDownload it (about 0.5 GB) in a terminal:\n  {script}\nthen restart dictate.",
         model.display()

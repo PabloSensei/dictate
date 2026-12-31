@@ -1,8 +1,8 @@
 //! dictate-bench: record your own test phrases and compare models on them.
 //!
 //!   dictate-bench record <dir> <phrases.txt>     record each phrase (Enter = start/stop)
-//!   dictate-bench run <dir> <model.bin>...        WER/CER/latency per model
-//!   dictate-bench file <audio.wav> <model.bin>    transcribe one file
+//!   dictate-bench run <dir> <model.bin|model.tzf>...  WER/CER/latency per model
+//!   dictate-bench file <audio.wav> <model.bin|model.tzf>  transcribe one file
 //!   dictate-bench bubble <out.bmp>                render bubble frames (light + dark)
 //!   dictate-bench demo <dir> [0xRRGGBB]           frames of the README animation
 //!   dictate-bench mics                            list microphones
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use dictate::audio::Recorder;
-use dictate::config::Config;
+use dictate::config::{Backend, Config};
 use dictate::engine::Engine;
 use dictate::{metrics, wav};
 // caption text: GDI on Windows, fontdue elsewhere (same API)
@@ -99,7 +99,7 @@ fn real_main() -> Result<(), String> {
             let bg = o.pos.get(2).map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16)).transpose().map_err(|e| e.to_string())?;
             demo_frames(Path::new(&o.pos[1]), bg.unwrap_or(0x1E1E20))
         }
-        _ => Err("usage:\n  dictate-bench record <dir> <phrases.txt>\n  dictate-bench run <dir> <model.bin>...\n  dictate-bench file <audio.wav> <model.bin>\n  dictate-bench bubble <out.bmp>\noptions: --prompt \"...\" --beam N --lang en --vad <silero.bin> --threads N --cpu".into()),
+        _ => Err("usage:\n  dictate-bench record <dir> <phrases.txt>\n  dictate-bench run <dir> <model.bin|model.tzf>...\n  dictate-bench file <audio.wav> <model.bin|model.tzf>\n  dictate-bench bubble <out.bmp>\noptions: --prompt \"...\" --beam N --lang en --vad <silero.bin> --threads N --cpu".into()),
     }
 }
 
@@ -281,7 +281,15 @@ fn record(dir: &Path, phrases: &Path, cfg: &Config) -> Result<(), String> {
 }
 
 fn load(model: &str, mut cfg: Config) -> Result<(Engine, f32), String> {
-    cfg.model = PathBuf::from(model);
+    let path = PathBuf::from(model);
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tzf")) {
+        cfg.backend = Backend::TinyAsr;
+        cfg.tinyasr_file = Some(path);
+    } else {
+        cfg.backend = Backend::Whisper;
+        cfg.model = path;
+        cfg.model_sha256 = None;
+    }
     let t = Instant::now();
     let e = Engine::load(&cfg)?;
     Ok((e, t.elapsed().as_secs_f32()))
@@ -348,6 +356,7 @@ fn run(dir: &Path, models: &[String], cfg: Config) -> Result<(), String> {
         let name = Path::new(model).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         eprintln!("== {name}");
         let (mut eng, load_s) = load(model, cfg.clone())?;
+        let backend = eng.backend_label();
         let (mut we, mut wn, mut ce, mut cn, mut ms, mut audio_s) = (0, 0, 0, 0, 0u128, 0f32);
         for ((w, reference), pcm) in clips.iter().zip(&audio) {
             let t = eng.transcribe(pcm)?;
@@ -363,14 +372,14 @@ fn run(dir: &Path, models: &[String], cfg: Config) -> Result<(), String> {
             eprintln!("  {clip} {a}/{b}  {hyp}");
             tsv.push_str(&format!("{name}\t{clip}\t{reference}\t{hyp}\t{a}\t{b}\t{infer}\n"));
         }
-        summary.push((name, 100.0 * we as f32 / wn.max(1) as f32, 100.0 * ce as f32 / cn.max(1) as f32, ms as f32 / clips.len() as f32, audio_s, load_s));
+        summary.push((name, 100.0 * we as f32 / wn.max(1) as f32, 100.0 * ce as f32 / cn.max(1) as f32, ms as f32 / clips.len() as f32, audio_s, load_s, backend));
     }
     std::fs::write(&report, tsv).map_err(|e| e.to_string())?;
 
     println!("\n{} phrases, beam {}, prompt: {:?}\n", clips.len(), cfg.beam_size, cfg.prompt);
-    println!("{:<28} {:>7} {:>7} {:>12} {:>9}", "model", "WER %", "CER %", "ms/phrase", "load");
-    for (n, wer, cer, ms, _, load_s) in &summary {
-        println!("{n:<28} {wer:>7.1} {cer:>7.1} {ms:>12.0} {load_s:>8.1}s");
+    println!("{:<28} {:>7} {:>7} {:>12} {:>9} {:>9}", "model", "WER %", "CER %", "ms/phrase", "load", "backend");
+    for (n, wer, cer, ms, _, load_s, backend) in &summary {
+        println!("{n:<28} {wer:>7.1} {cer:>7.1} {ms:>12.0} {load_s:>8.1}s {backend:>9}");
     }
     println!("\ndetails: {}", report.display());
     Ok(())

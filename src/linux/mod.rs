@@ -24,6 +24,7 @@ enum Msg {
     Copy(String),
     ToggleAutostart,
     UiLang(&'static str),
+    Backend(&'static str),
     Microphone(String),
     /// The microphone list was re-read: rebuild the menu.
     MicsListed,
@@ -240,6 +241,23 @@ fn run(rx: Receiver<Msg>, tray: Option<Handle<DictTray>>, mut bubble: Option<ove
                 app::set_microphone(&name);
                 refresh_tray(&tray);
             }
+            Some(Msg::Backend(code)) => {
+                let sh = shared();
+                if let Some(target) = config::Backend::parse(code)
+                    && target != sh.cfg.backend
+                {
+                    match dictate::tinyasr_packs::validate(target, &sh.cfg.language, &sh.cfg.tinyasr_dir) {
+                        Err(p) => {
+                            log::write(&format!("recognizer: {}", p.message().replace('\n', " | ")));
+                            notify(&p.message());
+                        }
+                        Ok(()) => match app::set_backend(target.as_str()) {
+                            Ok(()) => send(Msg::Restart),
+                            Err(e) => app::set_error(e),
+                        },
+                    }
+                }
+            }
             Some(Msg::MicsListed) => refresh_tray(&tray),
             Some(Msg::UiLang(code)) => {
                 app::set_ui_language(code);
@@ -390,6 +408,21 @@ impl ksni::Tray for DictTray {
             })
             .collect();
         m.push(SubMenu { label: t(T::Microphone).into(), submenu: mic_items, ..Default::default() }.into());
+
+        let backend = sh.cfg.backend;
+        let backend_items: Vec<MenuItem<Self>> = [(config::Backend::Whisper, T::RecognizerWhisper), (config::Backend::TinyAsr, T::RecognizerTinyAsr)]
+            .into_iter()
+            .map(|(b, label)| {
+                CheckmarkItem {
+                    label: t(label).into(),
+                    checked: backend == b,
+                    activate: Box::new(move |_| send(Msg::Backend(b.as_str()))),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+        m.push(SubMenu { label: t(T::Recognizer).into(), submenu: backend_items, ..Default::default() }.into());
 
         let auto_on = std::env::current_exe().is_ok_and(|e| autostart::is_enabled(&e));
         m.push(

@@ -35,6 +35,7 @@ const TAG_AUTOSTART: isize = 5;
 const TAG_ACCESSIBILITY: isize = 6;
 const TAG_UPDATE: isize = 7;
 const TAG_LANG: isize = 100; // 100 = system, 101.. = i18n::LANGS
+const TAG_BACKEND: isize = 300; // 300 = whisper, 301 = tinyasr
 const TAG_MIC: isize = 500; // 500 = system default, 501.. = MIC_NAMES
 const TAG_HISTORY: isize = 1000;
 
@@ -530,6 +531,11 @@ fn build_menu(menu: &NSMenu, c: &Controller) {
         }
     });
 
+    let backend = sh.cfg.backend;
+    let backends = add_submenu(menu, t(T::Recognizer));
+    add_item(&backends, c, t(T::RecognizerWhisper), TAG_BACKEND, true, backend == config::Backend::Whisper);
+    add_item(&backends, c, t(T::RecognizerTinyAsr), TAG_BACKEND + 1, true, backend == config::Backend::TinyAsr);
+
     let auto_on = std::env::current_exe().is_ok_and(|e| autostart::is_enabled(&e));
     add_item(menu, c, &plain(t(T::MenuAutostartLogin)), TAG_AUTOSTART, true, auto_on);
     separator(menu);
@@ -582,6 +588,25 @@ fn on_menu(tag: isize) {
             let code = if t == TAG_LANG { "auto" } else { i18n::LANGS[(t - TAG_LANG - 1) as usize].code() };
             app::set_ui_language(code);
             with_ui(|ui| ui.refresh_item());
+        }
+        n if n == TAG_BACKEND || n == TAG_BACKEND + 1 => {
+            let code = if n == TAG_BACKEND { "whisper" } else { "tinyasr" };
+            let Some(target) = config::Backend::parse(code) else { return };
+            let sh = shared();
+            if target == sh.cfg.backend {
+                return;
+            }
+            if let Err(p) = dictate::tinyasr_packs::validate(target, &sh.cfg.language, &sh.cfg.tinyasr_dir) {
+                alert(t(T::AppName), &p.message());
+                return;
+            }
+            if let Err(e) = app::set_backend(target.as_str()) {
+                app::set_error(e);
+                return;
+            }
+            with_ui(|ui| drop(ui.lock.take()));
+            app::spawn_successor();
+            quit();
         }
         TAG_MIC => app::set_microphone(""),
         t if t > TAG_MIC && t < TAG_HISTORY => {

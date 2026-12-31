@@ -319,6 +319,13 @@ pub fn set_ui_language(code: &str) {
 
 /// Microphone picked from the tray menu ("" = system default): used from the next
 /// dictation on and saved to dictate.ini. (Windows saves it from the settings window.)
+/// Recognizer picked from a menu: saved to dictate.ini; the engine reloads after a restart.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn set_backend(backend: &str) -> Result<(), String> {
+    let sh = shared();
+    config::save(&sh.cfg_path, &[("backend", backend.to_string())])
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 pub fn set_microphone(name: &str) {
     let sh = shared();
@@ -386,7 +393,7 @@ fn engine_thread(rx: Receiver<Vec<f32>>) {
     let sh = shared();
     let t0 = Instant::now();
     #[cfg(unix)]
-    if let Some(hint) = crate::unix::missing_model_hint(&sh.cfg.model) {
+    if let Some(hint) = crate::unix::missing_model_hint(&sh.cfg) {
         set_error(hint);
         return;
     }
@@ -398,8 +405,9 @@ fn engine_thread(rx: Receiver<Vec<f32>>) {
         }
     };
     log::write(&format!(
-        "model loaded in {:.1}s, {} threads",
+        "model loaded in {:.1}s, {} backend, {} threads",
         t0.elapsed().as_secs_f32(),
+        engine.backend_label(),
         dictate::engine::usable_threads(sh.cfg.threads)
     ));
     sh.ready.store(true, Ordering::Release);

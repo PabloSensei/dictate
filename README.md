@@ -168,6 +168,8 @@ comment for every option. The settings window edits the same file and keeps your
 | `model` | `models\ggml-large-v3-turbo.bin` | Whisper model in GGML format. Relative paths start at the ini file. |
 | `model_sha256` | *(turbo's hash)* | Checked on every start. Leave it empty for your own models. |
 | `vad_model` | `models\ggml-silero-v6.2.0.bin` | Silero voice activity detector. Leave it empty to turn VAD off. |
+| `backend` | `whisper` | `whisper` or `tinyasr` |
+| `tinyasr_dir` | `models\tinyasr` | Folder with the TinyASR packs and `silero_vad.onnx`. |
 | `language` | `auto` | `en`, `ru`, `de`, `pl`, `uk`, … or `auto` |
 | `prompt` | *(empty)* | Style and vocabulary hint, e.g. `Hi! Notes: Kubernetes, PostgreSQL, Grafana.` |
 | `replace` | — | Autocorrect rule `heard => wanted`. Repeat the line for more rules. |
@@ -241,6 +243,32 @@ dictate was written for people who would rather not trust a dictation app blindl
 > [!NOTE]
 > Windows doesn't let a normal app type into windows that run as administrator (UIPI).
 > Dictation into elevated apps needs dictate to run elevated too.
+
+## Two recognizers
+
+dictate can use Whisper (the default) or TinyASR, both on your own computer.
+
+| | Whisper large-v3-turbo | TinyASR |
+|---|---|---|
+| Hardware | best with an NVIDIA GPU | any CPU |
+| Model size | 1.6 GB | 33 MB download, 38 MB unpacked (92 MB RAM while loaded) |
+| Time per phrase | 0.17 s on an RTX 4070 Ti | 0.09 s on 4 threads of an i7-13700KF |
+| WER, 20 Russian phrases with English IT terms | 11.3% | 20.1% |
+
+This is one speaker's 20 short phrases, so treat it as a rough guide. On plain Russian
+the two are close. TinyASR loses where English technical terms appear inside Russian
+speech. The `prompt` works with TinyASR as a vocabulary: list your terms there.
+
+TinyASR needs a fixed speech language (not `auto`). Download the pack for your language:
+
+```powershell
+.\download-models.cmd -TinyAsr ru
+```
+
+(The `.cmd` avoids PowerShell's execution policy blocking the `.ps1`; the same arguments work with `.\download-models.ps1`.)
+On macOS and Linux run `./download-models.sh --tinyasr ru`. Then pick TinyASR under
+**Recognizer** in the settings (Recognition page), use the tray menu's Recognizer submenu
+on macOS and Linux, or set `backend = tinyasr` in `dictate.ini`.
 
 ## Accuracy and speed
 
@@ -414,9 +442,11 @@ key, such as Right Ctrl, a function key, or a mouse side button.
   contributors, the inference engine.
 - [OpenAI Whisper](https://github.com/openai/whisper), the speech recognition model.
 - [whisper-rs](https://codeberg.org/tazz4843/whisper-rs), the Rust bindings.
+- [TinyASR](https://github.com/dkaraush/tinyasr), the second recognizer and its models (Apache-2.0).
 - [Silero VAD](https://github.com/snakers4/silero-vad), the voice activity detector.
 - [windows-sys](https://github.com/microsoft/windows-rs), the Win32 API bindings.
 
 ## License
 
-[MIT](LICENSE). The models have their own licenses: Whisper is MIT and Silero VAD is MIT.
+[MIT](LICENSE). The models have their own licenses: Whisper is MIT, Silero VAD is MIT,
+and TinyASR and its models are Apache-2.0.

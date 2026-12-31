@@ -30,14 +30,23 @@ GETTING STARTED
 
 5. Click into any text field, hold Right Option, speak, and release.
 
+RECOGNIZERS
+
+Whisper is the default. For TinyASR (fast on any CPU, needs a fixed language,
+not auto) download a pack with:
+    /Applications/Dictate.app/Contents/Resources/download-models.sh --tinyasr ru
+Then pick TinyASR in menu > Recognizer, or set backend = tinyasr in dictate.ini.
+Switching restarts the app.
+
 SETTINGS
 
 ~/Library/Application Support/dictate/dictate.ini, a plain text file with comments
 (menu > Settings opens it in TextEdit). After editing, use menu > Restart.
-Menu > Microphone picks the microphone. Useful keys: hotkey (ROption, RCmd, RShift,
-F13...), mode (hold or toggle), language (en, ru, auto...), prompt (names and
-terms you say often), clipboard, history, overlay (bottom, center, off),
-live_preview, check_updates.
+Menu > Microphone picks the microphone and menu > Recognizer picks Whisper or
+TinyASR. Useful keys: hotkey (ROption, RCmd, RShift, F13...), mode (hold or
+toggle), language (en, ru, auto...), prompt (names and terms you say often),
+clipboard, history, overlay (bottom, center, off), live_preview, check_updates,
+backend, tinyasr_dir.
 
 Apple Silicon builds use the GPU (Metal). Intel Macs run on the CPU with the
 "small" model: about 2-5 s per phrase on a recent 6-8 core CPU. On Apple Silicon
