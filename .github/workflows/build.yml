@@ -21,7 +21,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev \
-            xvfb xdotool xautomation x11-utils imagemagick espeak-ng sox
+            xvfb xdotool xautomation x11-utils imagemagick
       - name: Rust
         run: rustup update stable && rustup default stable && rustup component add clippy
       - uses: Swatinem/rust-cache@v2
@@ -37,10 +37,13 @@ jobs:
       - name: Package
         run: tools/package-linux.sh
       - name: End-to-end test on Xvfb
+        shell: bash
         run: |
-          espeak-ng -v en-us -s 140 -w /tmp/speech.wav "Hello world. This is a dictation test on Linux."
-          sox /tmp/speech.wav -r 16000 -c 1 -b 16 /tmp/speech16.wav
-          tools/e2e-x11.sh dist-out/dictate-*-linux-x86_64/dictate /tmp/speech16.wav e2e-out
+          curl -fsSL -o /tmp/speech16.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/samples/jfk.wav
+          echo "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e  /tmp/speech16.wav" | sha256sum -c -
+          set -o pipefail
+          tools/e2e-x11.sh dist-out/dictate-*-linux-x86_64/dictate /tmp/speech16.wav e2e-out | tee e2e-out/result.txt
+          grep -q "country" e2e-out/result.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -128,7 +131,7 @@ jobs:
           key: models-tinyasr-0.4.0
       - name: Clippy
         shell: pwsh
-        run: .\build.ps1 clippy --all-targets --no-deps -- -D warnings
+        run: .\build.ps1 clippy --all-targets --no-deps '--' -D warnings
       - name: Tests
         shell: pwsh
         run: .\build.ps1 test
