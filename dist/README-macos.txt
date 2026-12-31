@@ -18,56 +18,49 @@ GETTING STARTED
    From Terminal the same thing is:
        xattr -dr com.apple.quarantine /Applications/Dictate.app
 
-3. Download the speech model (0.5 GB) in Terminal:
-       /Applications/Dictate.app/Contents/Resources/download-models.sh
-   It goes to ~/Library/Application Support/dictate/models and is checked by SHA-256.
-
-4. Start Dictate. macOS asks for three permissions; allow them in System Settings >
-   Privacy & Security, then use menu > Restart:
+3. Start Dictate. The models are bundled inside the app; on first use they are
+   copied to ~/Library/Application Support/dictate/models/tinyasr, so there is
+   nothing to download. macOS asks for three permissions; allow them in System
+   Settings > Privacy & Security, then use menu > Restart:
      - Accessibility: to type the text into other apps
      - Input Monitoring: to see the hotkey while other apps are in front
      - Microphone: asked on the first dictation (that first one may come out empty)
 
-5. Click into any text field, hold Right Option, speak, and release.
+4. Click into any text field, hold Right Option, speak, and release.
 
-RECOGNIZERS
+LANGUAGES
 
-Whisper is the default. For TinyASR (fast on any CPU, needs a fixed language,
-not auto) download a pack with:
-    /Applications/Dictate.app/Contents/Resources/download-models.sh --tinyasr ru
-Then pick TinyASR in menu > Recognizer, or set backend = tinyasr in dictate.ini.
-Switching restarts the app.
+TinyASR runs on the CPU; no GPU is needed. The bundled en-ru-uk pack covers
+English, Russian and Ukrainian. For another language set the language code in
+dictate.ini (menu > Settings); its pack is downloaded from Hugging Face on first
+use. auto considers English, Russian, the system/interface language and
+keyboard languages; setting a language explicitly is more reliable on short
+phrases. The prompt is a vocabulary hint: list names and terms you say often.
 
 SETTINGS
 
 ~/Library/Application Support/dictate/dictate.ini, a plain text file with comments
 (menu > Settings opens it in TextEdit). After editing, use menu > Restart.
-Menu > Microphone picks the microphone and menu > Recognizer picks Whisper or
-TinyASR. Useful keys: hotkey (ROption, RCmd, RShift, F13...), mode (hold or
-toggle), language (en, ru, auto...), prompt (names and terms you say often),
-clipboard, history, overlay (bottom, center, off), live_preview, check_updates,
-backend, tinyasr_dir.
-
-Apple Silicon builds use the GPU (Metal). Intel Macs run on the CPU with the
-"small" model: about 2-5 s per phrase on a recent 6-8 core CPU. On Apple Silicon
-you can switch to the more accurate large-v3-turbo:
-    download-models.sh "" turbo
-and set model / model_sha256 in dictate.ini as that script tells you.
-
-PRIVACY
-
-Everything runs on your Mac. There is no network code in the app; it never
-sends audio or text anywhere. The log (dictate.log) has timings, never text.
-The only request is the update check: at startup (and once a day) the system's
-curl asks api.github.com for the newest version. check_updates = false in
-dictate.ini turns it off.
+Menu > Microphone picks the microphone. Useful keys: hotkey (ROption, RCmd,
+RShift, F13...), mode (hold or toggle), language (en, ru, auto...), prompt
+(names and terms you say often), clipboard, history, overlay (bottom, center,
+off), live_preview, check_updates, auto_update (ignored on macOS: updates
+always ask), ui_language, tinyasr_dir.
 
 UPDATES
 
-When a newer version is out, a dialog offers to update (also menu > Update to ...):
-dictate downloads it, checks its SHA-256, replaces Dictate.app (dictate.ini and
-the models stay) and restarts. The app is signed ad hoc, not by an Apple
-developer ID, so macOS may ask for Accessibility and Input Monitoring again.
+When a newer version is out, a dialog asks whether to update (also menu > Update
+to ...). Automatic installation is disabled on macOS because the app is signed
+ad hoc: every update asks for Accessibility and Input Monitoring again.
+
+PRIVACY
+
+Everything runs on your Mac. Your voice never leaves the computer. dictate has
+no networking code of its own; network use goes through the system's curl: the
+update check and download from GitHub, and language pack downloads from Hugging
+Face when you choose a language not already present. No audio or dictated text
+is sent. The log (dictate.log) has timings, never text. check_updates = false
+turns the GitHub check off; auto_update has no effect on macOS.
 
 UNINSTALL
 

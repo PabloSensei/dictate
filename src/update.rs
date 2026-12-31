@@ -1,4 +1,4 @@
-//! Update check and one-click update.
+//! Update checks and installation (automatic when idle, or on click).
 //!
 //! dictate has no networking code of its own: it runs the system's curl (built into
 //! Windows 10+, macOS and Linux) to ask GitHub for the list of releases and to download
@@ -17,6 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const REPO: &str = "PabloSensei/dictate";
 const ATTEMPT_FILE: &str = "auto-attempt.txt";
 const HANDOFF_FILE: &str = "history-handoff.txt";
+const UPDATED_TO_FILE: &str = "updated-to.txt";
+const FILE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const UPDATE_IDLE: Duration = Duration::from_secs(60);
 
 /// This build's version. `DICTATE_FAKE_VERSION` pretends to be another one, to test
@@ -94,6 +96,10 @@ pub fn check(current: &str) -> Result<Option<Release>, String> {
     Ok(pick(releases, current))
 }
 
+fn safe_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-'))
+}
+
 pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("update check: {e}"))?;
     let arr = v.as_array().ok_or("update check: unexpected answer from GitHub")?;
@@ -103,20 +109,30 @@ pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
         .filter_map(|r| {
             let tag = r["tag_name"].as_str()?.to_string();
+            let version = tag.trim_start_matches('v').to_string();
+            if !safe_name(&version) {
+                return None;
+            }
             let assets = r["assets"].as_array().cloned().unwrap_or_default();
             let find = |pred: &dyn Fn(&str) -> bool| {
                 assets.iter().find(|a| a["name"].as_str().is_some_and(pred)).cloned()
             };
-            let asset = find(&|n: &str| n.ends_with(suffix));
-            let asset = asset.and_then(|a| {
-                Some((a["name"].as_str()?.to_string(), a["browser_download_url"].as_str()?.to_string(), a["size"].as_u64()?))
-            });
+            let asset = match find(&|n: &str| n.ends_with(suffix)) {
+                Some(a) => {
+                    let name = a["name"].as_str()?.to_string();
+                    if !safe_name(&name) {
+                        return None;
+                    }
+                    Some((name, a["browser_download_url"].as_str()?.to_string(), a["size"].as_u64()?))
+                }
+                None => None,
+            };
             let sha_url = asset.as_ref().and_then(|(name, _, _)| {
                 let want = format!("{name}.sha256");
                 find(&|n: &str| n == want).and_then(|a| a["browser_download_url"].as_str().map(str::to_string))
             });
             Some(Release {
-                version: tag.trim_start_matches('v').to_string(),
+                version,
                 tag,
                 prerelease: r["prerelease"].as_bool().unwrap_or(false),
                 page: r["html_url"].as_str().unwrap_or_default().to_string(),
@@ -227,19 +243,52 @@ pub fn write_handoff(data: &str) -> Result<(), String> {
     f.write_all(data.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn fresh_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age <= FILE_MAX_AGE)
+}
+
 /// Reads the post-update history file once and deletes it.
 pub fn take_handoff_file() -> Option<String> {
     let path = work_dir().join(HANDOFF_FILE);
     if !path.exists() {
         return None;
     }
-    let data = std::fs::read_to_string(&path).ok();
+    let fresh = fresh_file(&path);
+    let data = fresh.then(|| std::fs::read_to_string(&path).ok()).flatten();
     let _ = std::fs::remove_file(&path);
     data
 }
 
 pub fn clear_handoff() {
     let _ = std::fs::remove_file(work_dir().join(HANDOFF_FILE));
+}
+
+/// Records the version installed by this update for the new process's one notification.
+pub fn write_updated_to(version: &str) -> Result<(), String> {
+    let dir = work_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(UPDATED_TO_FILE);
+    std::fs::write(&path, version).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads and deletes `updated-to.txt`; returns the version only if fresh and matching.
+pub fn take_updated_to_file(running: &str) -> Option<String> {
+    let path = work_dir().join(UPDATED_TO_FILE);
+    if !path.exists() {
+        return None;
+    }
+    let fresh = fresh_file(&path);
+    let version = fresh.then(|| std::fs::read_to_string(&path).ok()).flatten().map(|s| s.trim().to_string());
+    let _ = std::fs::remove_file(&path);
+    version.filter(|v| !v.is_empty() && v == running)
+}
+
+pub fn clear_updated_to() {
+    let _ = std::fs::remove_file(work_dir().join(UPDATED_TO_FILE));
 }
 
 /// Downloads this build's archive and checks its SHA-256. `progress` gets 0..=100.
@@ -320,11 +369,6 @@ fn install_target() -> Result<PathBuf, String> {
 /// Unpacks the verified archive and starts the script that swaps the files in once
 /// this process has exited and then starts the new version. The caller quits right after.
 pub fn install(archive: &Path) -> Result<(), String> {
-    install_with(archive, None)
-}
-
-/// Like `install`, optionally marking the new process for the updated notification.
-pub fn install_with(archive: &Path, updated_to: Option<&str>) -> Result<(), String> {
     let new = unpack(archive)?;
     let target = install_target()?;
     let pid = std::process::id();
@@ -332,7 +376,6 @@ pub fn install_with(archive: &Path, updated_to: Option<&str>) -> Result<(), Stri
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let updated = updated_to.map(|v| format!("set \"DICTATE_UPDATED_TO={v}\"\r\n")).unwrap_or_default();
         // robocopy: /E with subfolders; dictate.ini is never in the zip, so it stays.
         let script = format!(
             "@echo off\r\n\
@@ -341,8 +384,7 @@ pub fn install_with(archive: &Path, updated_to: Option<&str>) -> Result<(), Stri
              findstr /C:\" {pid} \" \"{pids}\" >nul <nul && (ping -n 2 127.0.0.1 >nul <nul & goto wait)\r\n\
              robocopy \"{new}\" \"{target}\" /E /R:5 /W:1 /NP /NJH >\"{log}\"\r\n\
              echo robocopy exit %errorlevel% >>\"{log}\"\r\n\
-             set \"DICTATE_UPDATE_RESTART=1\"\r\n\
-             {updated}start \"\" \"{target}\\dictate.exe\"\r\n\
+             start \"\" \"{target}\\dictate.exe\"\r\n\
              rd /s /q \"{new}\"\r\n\
              del \"{archive}\" \"{pids}\"\r\n",
             new = new.display(),
@@ -350,7 +392,6 @@ pub fn install_with(archive: &Path, updated_to: Option<&str>) -> Result<(), Stri
             archive = archive.display(),
             log = dir.join("update.log").display(),
             pids = dir.join("pids.txt").display(),
-            updated = updated,
         );
         let path = dir.join("update.cmd");
         std::fs::write(&path, script).map_err(|e| e.to_string())?;
@@ -370,26 +411,18 @@ pub fn install_with(archive: &Path, updated_to: Option<&str>) -> Result<(), Stri
     #[cfg(not(windows))]
     {
         let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-        let qv = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
-        let env = match updated_to {
-            Some(v) => format!("DICTATE_UPDATE_RESTART=1 DICTATE_UPDATED_TO={} ", qv(v)),
-            None => "DICTATE_UPDATE_RESTART=1 ".to_string(),
-        };
         let swap = if cfg!(target_os = "macos") {
             format!(
-                "rm -rf {old}; mv {t} {old} && ditto {n}/Dictate.app {t} && rm -rf {old} || mv {old} {t}\n{env}{exe} >/dev/null 2>&1 &\n",
+                "rm -rf {old}; mv {t} {old} && ditto {n}/Dictate.app {t} && rm -rf {old} || mv {old} {t}\nopen {t}\n",
                 old = q(&target.with_extension("app.old")),
                 t = q(&target),
                 n = q(&new),
-                env = env,
-                exe = q(&target.join("Contents/MacOS/dictate")),
             )
         } else {
             format!(
-                "cp -Rf {n}/. {t}/\nchmod +x {t}/dictate {t}/download-models.sh\ncd {t} && {env}nohup ./dictate >/dev/null 2>&1 &\n",
+                "cp -Rf {n}/. {t}/\nchmod +x {t}/dictate\ncd {t} && nohup ./dictate >/dev/null 2>&1 &\n",
                 n = q(&new),
                 t = q(&target),
-                env = env,
             )
         };
         let script = format!(
@@ -479,5 +512,15 @@ mod tests {
         assert!(!attempt_blocks(Some("0.4.1"), "0.4.1"));
         assert!(!attempt_blocks(Some("0.4.0"), "0.4.1"));
         assert!(!attempt_blocks(None, "0.4.0"));
+    }
+
+    #[test]
+    fn release_names_are_safe() {
+        let safe = rel("v0.4.1", false, true);
+        let bad_tag = rel("v0.4.1;rm", false, true);
+        let bad_asset = safe.replace("dictate-v0.4.1", "dictate-v0.4.1&x");
+        let parsed = parse_releases(&format!("[{safe},{bad_tag},{bad_asset}]")).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].version, "0.4.1");
     }
 }

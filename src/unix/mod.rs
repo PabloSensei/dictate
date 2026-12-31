@@ -102,7 +102,8 @@ pub fn open_path(p: &Path) {
     }
 }
 
-/// Explains what to do when the model file is not there yet.
+/// Explains what to do when the Whisper model file is not there yet.
+#[cfg(feature = "whisper")]
 pub fn missing_model_hint(cfg: &config::Config) -> Option<String> {
     if cfg.backend == config::Backend::TinyAsr {
         return None;

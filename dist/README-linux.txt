@@ -13,56 +13,55 @@ GETTING STARTED
 
 1. Unpack this folder anywhere, for example to ~/.local/opt/dictate.
 
-2. Download the speech model (0.5 GB):
-       ./download-models.sh
-   It goes to ~/.local/share/dictate/models and is checked by SHA-256.
+2. Run ./dictate. The models are included in models/tinyasr next to the binary
+   and are copied to ~/.local/share/dictate/models/tinyasr on first use; there is
+   nothing to download. A microphone icon appears in the tray (on GNOME it needs
+   the AppIndicator extension, which Ubuntu has on by default).
 
-3. Run ./dictate. A microphone icon appears in the tray (on GNOME it needs the
-   AppIndicator extension, which Ubuntu has on by default).
-
-4. Click into any text field, hold Right Ctrl, speak, and release.
+3. Click into any text field, hold Right Ctrl, speak, and release.
 
    ./dictate --quit stops it, even without a tray icon.
    Tray menu > Start at login adds it to ~/.config/autostart.
 
-RECOGNIZERS
+LANGUAGES
 
-Whisper is the default. For TinyASR (fast on any CPU, needs a fixed language,
-not auto) download a pack with:
-    ./download-models.sh --tinyasr ru
-Then pick TinyASR in tray menu > Recognizer, or set backend = tinyasr in
-dictate.ini. Switching restarts the app.
+TinyASR runs on the CPU; no GPU is needed. The bundled en-ru-uk pack covers
+English, Russian and Ukrainian. For another language set the language code in
+dictate.ini; its pack is downloaded from Hugging Face on first use. auto
+considers English, Russian, the system/interface language and keyboard
+languages; setting the language explicitly is more reliable on short phrases.
+The prompt is a vocabulary hint: list names and terms you say often.
 
 SETTINGS
 
 ~/.local/share/dictate/dictate.ini, a plain text file with comments. After editing,
-use tray menu > Restart. Tray menu > Microphone picks the microphone and tray
-menu > Recognizer picks Whisper or TinyASR. Useful keys: hotkey (RCtrl, RAlt,
-RShift, F9...), mode (hold or toggle), language (en, ru, auto...), prompt (names
-and terms you say often), clipboard, history, overlay (bottom, center, off),
-live_preview, check_updates, threads (set it to your number of physical cores),
-backend, tinyasr_dir.
+use tray menu > Restart. Tray menu > Microphone picks the microphone. Useful keys:
+hotkey (RCtrl, RAlt, RShift, F9...), mode (hold or toggle), language (en, ru,
+auto...), prompt (names and terms you say often), clipboard, history, overlay
+(bottom, center, off), live_preview, check_updates, auto_update, ui_language,
+threads (set it to your number of physical cores), tinyasr_dir.
 
-Speed: the "small" model on the CPU takes about 2-5 s per phrase on a recent
-8-core CPU. "./download-models.sh '' turbo" gets large-v3-turbo: more accurate,
-several times slower on a CPU.
+UPDATES
+
+At startup (after 8 seconds) and once a day dictate checks GitHub for a newer
+version through the system's curl. With automatic updates (the default) it
+downloads and verifies the update quietly and installs it when you are idle: not
+dictating, no menu open, at least 60 seconds after your last phrase. It restarts
+and shows a short "Dictate was updated to ..." notification. Set check_updates or
+auto_update = false in dictate.ini to turn checking or automatic installation
+off. Offline check failures retry after 30 minutes.
 
 REQUIREMENTS
 
 x86_64 with AVX2, glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+...),
 an X11 session with a compositor for the transparent bubble, ALSA/PulseAudio/
-PipeWire for the microphone. notify-send (libnotify-bin) shows errors.
+PipeWire for the microphone. notify-send (libnotify-bin) shows notifications.
+No GPU needed. About 40 MB on disk.
 
 PRIVACY
 
-Everything runs on your computer. There is no network code in the app; it never
-sends audio or text anywhere. The log (dictate.log) has timings, never text.
-The only request is the update check: at startup (and once a day) the system's
-curl asks api.github.com for the newest version. check_updates = false in
-dictate.ini turns it off.
-
-UPDATES
-
-When a newer version is out, a notification says so and the tray menu offers
-"Update to ...": dictate downloads it, checks its SHA-256, replaces its files
-(dictate.ini and the models stay) and restarts.
+Everything runs on your computer. Your voice never leaves the computer. dictate
+has no networking code of its own; network use goes through the system's curl:
+the update check and download from GitHub, and language pack downloads from
+Hugging Face when you choose a language not already present. No audio or dictated
+text is sent. The log (dictate.log) has timings, never text.

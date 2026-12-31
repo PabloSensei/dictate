@@ -93,8 +93,6 @@ fn set_ui_language(code: &str) {
 }
 
 pub fn main() {
-    // Restarted after saving settings: take over the previous process's session history.
-    let carried = app::take_handoff();
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     i18n::set(i18n::resolve("auto")); // until the config says otherwise
 
@@ -121,6 +119,8 @@ pub fn main() {
         return;
     }
     MUTEX.store(m, Ordering::Release);
+    // Restarted after settings or an update: take over the previous process's session history.
+    let carried = app::take_handoff();
 
     let cfg_path = config::path_next_to_exe();
     let cfg = match config::load_or_create(&cfg_path) {

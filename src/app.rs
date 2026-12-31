@@ -55,10 +55,6 @@ pub enum Update {
 
 /// Set on the new process when restarting: the session history comes on stdin.
 const HANDOFF_ENV: &str = "DICTATE_HISTORY_HANDOFF";
-/// Set by the updater script on the new process; history is then read from the update file.
-const UPDATE_RESTART_ENV: &str = "DICTATE_UPDATE_RESTART";
-/// Set by the updater script for the one quiet "updated" notification.
-const UPDATED_TO_ENV: &str = "DICTATE_UPDATED_TO";
 
 /// True while the settings window records a new hotkey: the hotkey thread ignores keys.
 pub static HOTKEY_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -98,6 +94,7 @@ pub struct Shared {
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 static POSTER: OnceLock<fn(UiEvent)> = OnceLock::new();
+static UPDATED_VERSION: OnceLock<String> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
@@ -289,7 +286,7 @@ pub fn update_clicked() {
     let _ = thread::Builder::new().name("update".into()).spawn(move || {
         if let Some(archive) = cached {
             if claim_ready(&rel, &archive) {
-                finish_update(rel, archive, true);
+                finish_update(rel, archive);
             }
         } else {
             install_update(rel);
@@ -345,7 +342,7 @@ fn auto_update_download(rel: dictate::update::Release) {
                 }
                 if update_can_install() {
                     if claim_ready(&rel, &archive) {
-                        finish_update(rel, archive, true);
+                        finish_update(rel, archive);
                     }
                     return;
                 }
@@ -355,7 +352,11 @@ fn auto_update_download(rel: dictate::update::Release) {
         Err(e) => {
             *sh.update.lock().unwrap() = Update::Available(rel);
             post(UiEvent::UpdateState);
-            set_error(format!("{}: {e}", t(T::UpdFailed)));
+            log::write(&format!("automatic update download failed: {e}"));
+            let _ = thread::Builder::new().name("update-retry".into()).spawn(|| {
+                thread::sleep(Duration::from_secs(30 * 60));
+                let _ = check_updates(false);
+            });
         }
     }
 }
@@ -376,7 +377,7 @@ fn install_update(rel: dictate::update::Release) {
         }
     });
     match result {
-        Ok(archive) => finish_update(rel, archive, false),
+        Ok(archive) => finish_update(rel, archive),
         Err(e) => {
             *sh.update.lock().unwrap() = Update::Available(rel);
             post(UiEvent::UpdateState);
@@ -385,7 +386,7 @@ fn install_update(rel: dictate::update::Release) {
     }
 }
 
-fn finish_update(rel: dictate::update::Release, archive: PathBuf, notify: bool) {
+fn finish_update(rel: dictate::update::Release, archive: PathBuf) {
     let sh = shared();
     if let Err(e) = dictate::update::record_attempt(&rel.version) {
         log::write(&format!("update attempt record failed: {e}"));
@@ -393,6 +394,9 @@ fn finish_update(rel: dictate::update::Release, archive: PathBuf, notify: bool) 
         post(UiEvent::UpdateState);
         set_error(format!("{}: {e}", t(T::UpdFailed)));
         return;
+    }
+    if let Err(e) = dictate::update::write_updated_to(&rel.version) {
+        log::write(&format!("update version note failed: {e}"));
     }
     if sh.history.mode() == history::Mode::Session {
         let entries = sh.history.entries();
@@ -405,7 +409,7 @@ fn finish_update(rel: dictate::update::Release, archive: PathBuf, notify: bool) 
         dictate::update::clear_handoff();
     }
     log::write(&format!("installing update {}", rel.version));
-    let result = dictate::update::install_with(&archive, notify.then_some(rel.version.as_str()));
+    let result = dictate::update::install(&archive);
     match result {
         Ok(()) => {
             log::write("update ready, restarting");
@@ -413,6 +417,7 @@ fn finish_update(rel: dictate::update::Release, archive: PathBuf, notify: bool) 
         }
         Err(e) => {
             dictate::update::clear_handoff();
+            dictate::update::clear_updated_to();
             *sh.update.lock().unwrap() = Update::Available(rel);
             post(UiEvent::UpdateState);
             set_error(format!("{}: {e}", t(T::UpdFailed)));
@@ -424,19 +429,21 @@ pub fn take_clipboard_text() -> Option<String> {
     shared().to_clipboard.lock().unwrap().take()
 }
 
-/// After a restart: the previous process's session history, piped on stdin (settings
-/// restart) or read once from the update work file (update restart).
-/// Call first thing in `main`.
+/// After a restart: the previous process's session history on stdin (settings restart)
+/// or read once from the update work files (update restart, after the instance lock).
+/// Call first thing after taking the single-instance lock.
 pub fn take_handoff() -> Vec<Entry> {
+    let running = dictate::update::current_version();
+    if let Some(v) = dictate::update::take_updated_to_file(&running) {
+        let _ = UPDATED_VERSION.set(v);
+    }
+    let update_history = dictate::update::take_handoff_file();
     if std::env::var_os(HANDOFF_ENV).is_some() {
         let mut s = String::new();
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
         return history::decode_all(&s);
     }
-    if std::env::var_os(UPDATE_RESTART_ENV).is_some() {
-        return dictate::update::take_handoff_file().map(|s| history::decode_all(&s)).unwrap_or_default();
-    }
-    Vec::new()
+    update_history.map(|s| history::decode_all(&s)).unwrap_or_default()
 }
 
 /// Sets up the shared state. The caller has loaded the config and set the UI language.
@@ -480,10 +487,8 @@ pub fn init(cfg: Config, cfg_path: PathBuf, carried: Vec<Entry>) {
 
 /// Starts the engine and hotkey threads. Call after `init` and `set_poster`.
 pub fn start_threads() {
-    if let Ok(v) = std::env::var(UPDATED_TO_ENV)
-        && !v.is_empty()
-    {
-        note(i18n::fill(t(T::UpdInstalled), &[("v", &v)]));
+    if let Some(v) = UPDATED_VERSION.get() {
+        note(i18n::fill(t(T::UpdInstalled), &[("v", v)]));
     }
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let _ = thread::Builder::new().name("engine".into()).spawn(move || engine_thread(rx));
@@ -646,7 +651,7 @@ fn prepare_tinyasr(sh: &Shared) {
 fn engine_thread(rx: Receiver<Vec<f32>>) {
     let sh = shared();
     let t0 = Instant::now();
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "whisper"))]
     if !uses_tinyasr(&sh.cfg)
         && let Some(hint) = crate::unix::missing_model_hint(&sh.cfg)
     {

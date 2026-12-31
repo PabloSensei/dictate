@@ -146,16 +146,6 @@ pub fn needed(language: &str, system_language: &str) -> Vec<&'static str> {
     needed_for(language, system_language, "auto", &[])
 }
 
-#[cfg(windows)]
-pub fn download_hint(language: &str) -> String {
-    format!("{} -TinyAsr {language}", crate::download::script_path())
-}
-
-#[cfg(not(windows))]
-pub fn download_hint(language: &str) -> String {
-    format!("{} --tinyasr {language}", crate::download::script_path())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
     AutoLanguage,
@@ -168,11 +158,9 @@ impl Problem {
         match self {
             Self::AutoLanguage => t(T::TinyAsrAutoLang).to_string(),
             Self::Unsupported { lang } => i18n::fill(t(T::TinyAsrNoPack), &[("lang", lang)]),
-            Self::MissingPack { lang, path } => format!(
-                "{}\n{}\n{}",
-                i18n::fill(t(T::TinyAsrPackMissing), &[("lang", lang), ("path", &path.display().to_string())]),
-                t(T::DownloadCommand),
-                download_hint(lang)
+            Self::MissingPack { lang, path } => i18n::fill(
+                t(T::TinyAsrPackMissing),
+                &[("lang", lang), ("path", &path.display().to_string())],
             ),
         }
     }
@@ -235,6 +223,41 @@ pub fn install_gz(gz_path: &Path, dest: &Path, expected_gz: &str, expected_sha: 
     res
 }
 
+fn bundled_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        #[cfg(target_os = "macos")]
+        if let Some(contents) = dir.parent() {
+            dirs.push(contents.join("Resources/models/tinyasr"));
+        }
+        dirs.push(dir.join("models/tinyasr"));
+    }
+    dirs
+}
+
+/// Copies a bundled file if its unpacked sha matches; via .part + rename.
+pub fn copy_verified_file(src: &Path, dest: &Path, expected_sha: &str) -> Result<bool, String> {
+    if !src.is_file() {
+        return Ok(false);
+    }
+    let got = crate::engine::sha256_file(src)?;
+    if got != expected_sha {
+        return Ok(false);
+    }
+    let part = part_path(dest);
+    if let Err(e) = std::fs::copy(src, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", src.display()));
+    }
+    if let Err(e) = std::fs::rename(&part, dest) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", dest.display()));
+    }
+    Ok(true)
+}
+
 fn ensure_file(dir: &Path, name: &str, progress: &dyn Fn(u32)) -> Result<(), String> {
     let pack = file(name).ok_or_else(|| format!("{name}: not in tinyasr-packs.txt"))?;
     let dest = dir.join(name);
@@ -243,6 +266,11 @@ fn ensure_file(dir: &Path, name: &str, progress: &dyn Fn(u32)) -> Result<(), Str
             return Ok(());
         }
         let _ = std::fs::remove_file(&dest);
+    }
+    for bundled in bundled_dirs() {
+        if copy_verified_file(&bundled.join(name), &dest, pack.sha)? {
+            return Ok(());
+        }
     }
     let gz = dir.join(format!("{name}.gz.part"));
     let _ = std::fs::remove_file(&gz);
@@ -460,7 +488,29 @@ mod tests {
         assert_eq!(validate(Backend::TinyAsr, "xx", &empty), Err(Problem::Unsupported { lang: "xx".into() }));
         assert!(validate(Backend::Whisper, "auto", &empty).is_ok());
         let msg = Problem::MissingPack { lang: "ru".into(), path: empty.join("en-ru-uk.tzf") }.message();
-        assert!(msg.contains("ru") && msg.contains(t(T::DownloadCommand)) && msg.contains(&download_hint("ru")));
+        assert!(msg.contains("ru") && msg.contains("en-ru-uk.tzf"));
+    }
+
+    #[test]
+    fn bundled_copy_checks_and_renames() {
+        let dir = std::env::temp_dir().join(format!("dictate-packs-bundle-{}", std::process::id()));
+        let bundled = dir.join("bundled");
+        let target = dir.join("target");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let data = b"bundled tinyasr";
+        std::fs::write(bundled.join("x.tzf"), data).unwrap();
+        let dest = target.join("x.tzf");
+        assert!(copy_verified_file(&bundled.join("x.tzf"), &dest, &hex(data)).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), data.as_slice());
+        assert!(!target.join("x.tzf.part").exists());
+
+        let bad = target.join("bad.tzf");
+        let wrong = "0".repeat(64);
+        assert!(!copy_verified_file(&bundled.join("x.tzf"), &bad, &wrong).unwrap());
+        assert!(!bad.exists() && !target.join("bad.tzf.part").exists());
+        assert!(!copy_verified_file(&bundled.join("missing.tzf"), &bad, &hex(data)).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

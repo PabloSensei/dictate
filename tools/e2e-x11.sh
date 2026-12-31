@@ -8,21 +8,21 @@
 #
 # Runs with its own data folder and dictate.ini (hotkey F9: xdotool adds Left Ctrl to a
 # Right Ctrl press, which the app rightly treats as a shortcut). Models come from
-# $MODELS (default: ~/.local/share/dictate/models, where download-models.sh puts them).
+# $MODELS (default: the models folder next to the binary, with tinyasr/ inside).
 # Screenshots and logs go to out-dir (default ./e2e-out).
 set -u
 bin=$(realpath "$1")
 wav=$(realpath "$2")
 out=$(realpath -m "${3:-e2e-out}")
 mkdir -p "$out"
-models=${MODELS:-$HOME/.local/share/dictate/models}
+models=${MODELS:-$(dirname "$bin")/models}
 export XDG_DATA_HOME=$(mktemp -d)
 data="$XDG_DATA_HOME/dictate"
 mkdir -p "$data"
 ln -s "$(realpath "$models")" "$data/models"
 cat >"$data/dictate.ini" <<INI
-model = models/ggml-small.bin
-vad_model = models/ggml-silero-v6.2.0.bin
+tinyasr_dir = models/tinyasr
+language = en
 hotkey = F9
 history = off
 INI

@@ -5,16 +5,17 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-export GGML_NATIVE=OFF GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
-cargo build --release --no-default-features
+./download-models.sh
+cargo build --release
 
 out=dist-out
 name="dictate-$version-linux-x86_64"
 stage="$out/$name"
 rm -rf "$stage"
-mkdir -p "$stage"
-cp target/release/dictate download-models.sh tinyasr-packs.txt "$stage/"
-chmod +x "$stage/dictate" "$stage/download-models.sh"
+mkdir -p "$stage/models/tinyasr"
+cp target/release/dictate "$stage/"
+chmod +x "$stage/dictate"
+cp models/tinyasr/* "$stage/models/tinyasr/"
 cp dist/README-linux.txt "$stage/README.txt"
 cp dist/THIRD-PARTY-NOTICES.txt LICENSE "$stage/"
 cp vendor/tinyasr/LICENSE "$stage/LICENSE-APACHE-2.0.txt"

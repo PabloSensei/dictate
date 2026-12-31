@@ -229,7 +229,6 @@ fn request_permissions() {
 }
 
 pub fn main() {
-    let carried = app::take_handoff();
     i18n::set(i18n::resolve("auto"));
     let lock = match unix::lock_instance() {
         Ok(l) => l,
@@ -242,6 +241,7 @@ pub fn main() {
     if let Cli::Done = unix::command_line(lock.is_some()) {
         return;
     }
+    let carried = app::take_handoff();
     let Some(mtm) = MainThreadMarker::new() else { return };
     let nsapp = NSApplication::sharedApplication(mtm);
     nsapp.setActivationPolicy(NSApplicationActivationPolicy::Accessory);

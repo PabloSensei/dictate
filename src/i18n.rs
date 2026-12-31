@@ -145,13 +145,15 @@ pub fn system_code() -> String {
     }
 }
 
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetKeyboardLayoutList(n: i32, list: *mut isize) -> i32;
+}
+
 /// The languages of the installed keyboard layouts (Windows only; empty elsewhere).
 #[cfg(windows)]
 pub fn keyboard_codes() -> Vec<String> {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetKeyboardLayoutList(n: i32, list: *mut isize) -> i32;
-    }
     unsafe {
         let n = GetKeyboardLayoutList(0, std::ptr::null_mut());
         if n <= 0 {
@@ -323,7 +325,6 @@ texts! {
     TinyAsrAutoLang => ["TinyASR нужен фиксированный язык речи. Выберите его в разделе «Распознавание».", "TinyASR needs a fixed speech language. Choose it under Recognition.", "TinyASR wymaga ustalonego języka mowy. Wybierz go w sekcji Rozpoznawanie.", "TinyASR потребує фіксованої мови мовлення. Виберіть її в розділі «Розпізнавання»."],
     TinyAsrNoPack => ["Для TinyASR нет пакета для языка «{lang}». Выберите другой язык речи или Whisper.", "TinyASR has no pack for \"{lang}\". Choose another speech language or Whisper.", "TinyASR nie ma pakietu dla języka „{lang}”. Wybierz inny język mowy lub Whisper.", "TinyASR не має пакета для мови «{lang}». Виберіть іншу мову мовлення або Whisper."],
     TinyAsrPackMissing => ["Модель TinyASR для «{lang}» не найдена: {path}", "TinyASR model for \"{lang}\" not found: {path}", "Nie znaleziono modelu TinyASR dla „{lang}”: {path}", "Модель TinyASR для «{lang}» не знайдено: {path}"],
-    DownloadCommand => ["Скачайте её этой командой:", "Download it with this command:", "Pobierz ją tym poleceniem:", "Завантажте її цією командою:"],
     Prompt => ["Подсказка для модели", "Hint for the model", "Podpowiedź dla modelu", "Підказка для моделі"],
     PromptSub => ["Термины, которые часто говорите: модель напишет их так же", "Terms you often say: the model will spell them the same way", "Terminy, których często używasz: model zapisze je tak samo", "Терміни, які часто кажете: модель напише їх так само"],
     Space => ["Пробел после фразы", "Space after each phrase", "Spacja po każdej frazie", "Пробіл після фрази"],

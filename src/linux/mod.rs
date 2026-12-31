@@ -96,7 +96,6 @@ fn notify(msg: &str) {
 }
 
 pub fn main() {
-    let carried = app::take_handoff();
     i18n::set(i18n::resolve("auto"));
     let lock = match unix::lock_instance() {
         Ok(l) => l,
@@ -105,6 +104,7 @@ pub fn main() {
     if let Cli::Done = unix::command_line(lock.is_some()) {
         return;
     }
+    let carried = app::take_handoff();
     if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland")) {
         let w = "This is a Wayland session. dictate supports X11 only for now: on the login screen, \
                  pick \"Ubuntu on Xorg\" (gear icon). Under Wayland the hotkey and typing work only in X11 apps.";

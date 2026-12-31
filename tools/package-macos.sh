@@ -1,7 +1,6 @@
 #!/bin/bash
 # Builds Dictate.app and a zip for this Mac's architecture (run on macOS):
 #   tools/package-macos.sh            -> dist-out/dictate-<version>-macos-<arch>.zip
-# Apple Silicon gets the Metal build; Intel runs on the CPU with portable x86 flags.
 # The app is signed ad hoc (no Apple Developer ID), so macOS asks to confirm the first
 # launch, and permissions are granted again after each update.
 set -euo pipefail
@@ -10,23 +9,16 @@ cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 arch=$(uname -m)
 export MACOSX_DEPLOYMENT_TARGET=11.0
-export CMAKE_OSX_DEPLOYMENT_TARGET=11.0
-features=()
-if [ "$arch" = arm64 ]; then
-    features=(--features metal)
-else
-    export GGML_NATIVE=OFF GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
-fi
-cargo build --release --no-default-features ${features[@]+"${features[@]}"}
+./download-models.sh
+cargo build --release
 
 out=dist-out
 app="$out/Dictate.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/models/tinyasr"
 cp target/release/dictate "$app/Contents/MacOS/dictate"
 sed "s/@VERSION@/$version/g" assets/Info.plist >"$app/Contents/Info.plist"
-cp download-models.sh tinyasr-packs.txt "$app/Contents/Resources/"
-chmod +x "$app/Contents/Resources/download-models.sh"
+cp models/tinyasr/* "$app/Contents/Resources/models/tinyasr/"
 cp dist/README-macos.txt "$app/Contents/Resources/README.txt"
 cp dist/THIRD-PARTY-NOTICES.txt LICENSE "$app/Contents/Resources/"
 cp vendor/tinyasr/LICENSE "$app/Contents/Resources/LICENSE-APACHE-2.0.txt"

@@ -1,5 +1,5 @@
 @echo off
-rem Downloads the default models (1.6 GB) next to dictate.exe. Double-click to run.
+rem Downloads the TinyASR models for the source tree.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0download-models.ps1" %*
 echo.
 pause

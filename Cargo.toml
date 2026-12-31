@@ -2,11 +2,11 @@
 name = "dictate"
 version = "0.4.0"
 edition = "2024"
-description = "Private, offline push-to-talk dictation for Windows, macOS and Linux, powered by whisper.cpp"
+description = "Private, offline push-to-talk dictation for Windows, macOS and Linux, powered by TinyASR"
 license = "MIT"
 repository = "https://github.com/PabloSensei/dictate"
 readme = "README.md"
-keywords = ["dictation", "speech-to-text", "whisper", "offline", "push-to-talk"]
+keywords = ["dictation", "speech-to-text", "tinyasr", "offline", "push-to-talk"]
 categories = ["accessibility", "multimedia::audio"]
 publish = false
 

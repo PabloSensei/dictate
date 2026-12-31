@@ -5,62 +5,61 @@ GETTING STARTED
 
 1. Unpack this folder anywhere, for example to %LOCALAPPDATA%\Programs\dictate.
    Settings (dictate.ini) and models are kept inside it, so it is fully portable.
+   The models are included in models\tinyasr; there is nothing else to download.
 
-2. Double-click download-models.cmd. It downloads the Whisper model (large-v3-turbo,
-   1.6 GB, in the cuda zip; small, 0.5 GB, in the cpu zip) and the Silero voice
-   activity detector from Hugging Face into the models folder and checks their SHA-256.
-
-3. Run dictate.exe. Windows SmartScreen may warn about an unknown publisher
+2. Run dictate.exe. Windows SmartScreen may warn about an unknown publisher
    because the exe is not code-signed: click "More info", then "Run anyway".
 
-4. Click into any text field, hold Right Ctrl, speak, and release.
+3. Click into any text field, hold Right Ctrl, speak, and release.
 
 Left-click the tray icon to open the settings: hotkey, hold or toggle mode,
-microphone, speech language, vocabulary hint, bubble, copy to clipboard, history,
-interface language, start with Windows, update check. Tray menu > History...
-shows what you dictated.
+microphone, recognizer, speech language, vocabulary hint, bubble, copy to
+clipboard, history, updates, interface language, start with Windows. Tray menu >
+History... shows what you dictated.
 
-RECOGNIZERS
+RECOGNIZER AND LANGUAGES
 
-Whisper is the default. TinyASR is faster on a CPU and uses one small pack per
-language. Open a terminal in this folder and run "download-models.cmd -TinyAsr ru"
-(use your language; a .ps1 may be blocked by the execution policy), then pick
-TinyASR under Settings > Recognition > Recognizer. TinyASR needs a fixed speech
-language (not auto). Switching saves and restarts the app.
+dictate uses TinyASR on the CPU; no GPU is needed. The bundled en-ru-uk pack
+covers English, Russian and Ukrainian. To use another language, pick it under
+Speech language; its pack is downloaded from Hugging Face on first use.
+language = auto guesses among English, Russian, your system/interface language
+and your keyboard languages. Setting the language explicitly is more reliable
+for short phrases.
+
+The prompt is a vocabulary hint: list names and terms you say often (for
+example your English IT terms), and the model spells them the same way.
 
 UPDATES
 
-At startup dictate asks GitHub whether a newer version is out. If so, a balloon
-says so: click it, or tray menu > Update to ..., and dictate downloads the new
-zip, checks its SHA-256, replaces its files (dictate.ini and models stay) and
-restarts. Turn the check off in Settings > Application.
+At startup (after 8 seconds) and once a day dictate checks GitHub for a newer
+version using Windows' curl. With automatic updates (the default) it downloads
+and verifies the update quietly and installs it when you are idle: not
+dictating, no settings window or menu open, at least 60 seconds after your last
+phrase. It then restarts and shows a short "Dictate was updated to ..."
+notification. Settings > Application > Updates can be set to Automatic, Ask or
+Off; in dictate.ini the keys are check_updates and auto_update. Offline check
+failures retry after 30 minutes.
 
 REQUIREMENTS
 
-  cuda zip: Windows 10/11 x64, an NVIDIA GeForce RTX 20 series or newer
-            (Turing and later), driver 580 or newer, about 2 GB of free VRAM.
-  cpu zip:  Windows 10/11 x64 and a CPU with AVX2, no GPU needed. It uses the
-            smaller Whisper "small" model with 8 threads: about 2-5 s per phrase
-            on a modern 8-core desktop CPU, and somewhat less accurate than
-            large-v3-turbo. Set "threads" in dictate.ini to your number of
-            performance cores. large-v3-turbo also works on a CPU but takes
-            about 12 s per phrase (download-models.ps1 -Model turbo).
+  Windows 10/11 x64, any CPU with AVX2. No GPU needed. About 40 MB on disk.
 
 PRIVACY
 
-dictate has no network code of its own. Audio stays in memory and text is typed with
-SendInput. The clipboard is used only if you turn on "Copy to clipboard" or press
-Copy in the history. The history is kept in memory until you quit, unless you
-choose "On disk". The log (%LOCALAPPDATA%\dictate\dictate.log) holds only
-timings and errors. Downloads are made by tools you can see: download-models.cmd
-for the models, and Windows' curl.exe for the update check (api.github.com, at
-startup and once a day) and for updates you start. No audio or text is sent.
+Your voice never leaves the computer. dictate has no networking code of its
+own: audio stays in memory and text is typed with SendInput. Network use is
+only through the system curl: the update check and update download from GitHub,
+and language pack downloads from Hugging Face when you choose a language not
+already present. No audio or dictated text is ever sent. The clipboard is used
+only when you turn on "Copy to clipboard" or press Copy in the history. History
+is kept in memory until you quit unless you choose "On disk". The log
+(%LOCALAPPDATA%\dictate\dictate.log) holds only timings and errors. Downloads
+are checked by SHA-256.
 
 FILES
 
   dictate.exe              the app (tray)
   dictate-bench.exe        compare models on your own voice (see the GitHub README)
-  download-models.cmd/.ps1 model downloader
-  tinyasr-packs.txt        TinyASR pack names and checksums
-  *.dll                    cuBLAS (cuda zip) and the Microsoft C++ runtime
+  models\tinyasr\          en-ru-uk.tzf, silero_vad.onnx, tinylid.bin
+  dictate.ini              created on first run
   LICENSE, LICENSE-APACHE-2.0.txt, THIRD-PARTY-NOTICES.txt
